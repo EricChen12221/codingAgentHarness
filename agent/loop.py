@@ -3,7 +3,7 @@ from . import model
 from .tools import SCHEMAS, Tools
 import json
 
-SYSTEM = """You are a careful coding assistant working inside one project directory.
+SYSTEM_LONG = """You are a careful coding assistant working inside one project directory.
 Rules:
 - Test files are read-only. The tests define correct behavior; fix the source code to satisfy them.
 - ALWAYS call read_file on a file immediately before editing it. Never edit from memory.
@@ -17,6 +17,14 @@ Rules:
 - If the user rejects an action, stop and ask what they want instead.
 - A failing assertion does not name the source file. Use search_files for the function name (for example ‘def average’) or list_files to find it, then read_file it.
 - When done, reply with a short summary and no tool call."""
+
+SYSTEM_SHORT = """You are a coding assistant working inside one project directory.
+- Test files are read-only. Fix the source code so the tests pass.
+- Read a file before editing it.
+- After editing, run the tests.
+- When the tests pass, reply with a one-sentence summary and no tool call."""
+
+SYSTEM = SYSTEM_SHORT
 
 MAX_STEPS = 12
 READ_ONLY = {"list_files", "read_file", "search_files"}

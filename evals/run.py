@@ -53,10 +53,10 @@ def run_one(fixture: Path, model: str) -> dict:
 
         passed = error is None and grade(work)
 
-        if not passed:
-            out = Path(__file__).parent / "results" / f"{fixture.name}-{int(time.time())}"
-            shutil.copytree(work, out)
-            (out / "transcript.json").write_text(json.dumps(agent.messages, indent=2))
+        tag = "pass" if passed else "fail"
+        out = Path(tempfile.mkdtemp(prefix=f"{fixture.name}-{tag}-", dir="results"))
+        shutil.copytree(work, out, dirs_exist_ok=True)
+        (out / "transcript.json").write_text(json.dumps(agent.messages, indent=2))
 
         return {"passed": passed,
                 "steps": agent.steps,

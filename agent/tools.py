@@ -25,23 +25,6 @@ class Tools:
         self.root = Path(root).resolve()
         self.read_since_edit = set()
 
-    def _source_hint(self, output: str) -> str:
-        files = []
-        for m in re.finditer(r"^([\w./-]+\.py):\d+", output, re.M):
-            f = m.group(1)
-            if f.startswith("/") or "site-packages" in f or f in files:
-                continue
-            try:
-                if is_protected(self.root, resolve_in_workspace(self.root, f)):
-                    continue
-            except Exception:
-                continue
-            files.append(f)
-        if not files:
-            return ""
-        return (f"\nHint: the failing code runs through {', '.join(files)}. "
-                "read_file it and fix the bug there. Do not edit the tests.")
-
     def source_files(self) -> list[str]:
         out = []
         for p in sorted(self.root.rglob("*.py")):
@@ -176,8 +159,6 @@ class Tools:
         except subprocess.TimeoutExpired:
             return "ERROR: timed out after 120s."
         out = truncate(f"exit code {r.returncode}\n{r.stdout}\n{r.stderr}")
-        if r.returncode != 0:
-            out += self._source_hint(r.stdout)
         return out
 
     # dispatch 
