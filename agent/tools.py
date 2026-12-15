@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import os
+
 from .safety import (SKIP_DIRS, ask_approval, command_allowed,
                      resolve_in_workspace, is_protected, truncate)
 
@@ -20,46 +22,37 @@ def _strip_line_numbers(s: str) -> str:
         return "\n".join(_LINENO.sub("", l, count=1) for l in lines)
     return s
 
+def _walk(self, base=None):
+    """Yield (path, relative_path) for every file, pruning SKIP_DIRS."""
+    base = base or self.root
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for f in sorted(filenames):
+            p = Path(dirpath) / f
+            yield p, p.relative_to(self.root)
+
 class Tools:
     def __init__(self, root: str):
         self.root = Path(root).resolve()
         self.read_since_edit = set()
 
     def source_files(self) -> list[str]:
-        out = []
-        for p in sorted(self.root.rglob("*.py")):
-            rel = p.relative_to(self.root)
-            if any(part in SKIP_DIRS for part in rel.parts) or is_protected(self.root, p):
-                continue
-            out.append(str(rel))
-        return out
+        return [str(rel) for p, rel in self._walk()
+                if p.suffix == ".py" and not is_protected(self.root, p)]
 
     def list_files(self, path: str = ".") -> str:
         base = resolve_in_workspace(self.root, path)
         out = []
-        for p in sorted(base.rglob("*")):
-            if any(part in SKIP_DIRS for part in p.parts) or p.is_dir():
-                continue
-            out.append(str(p.relative_to(self.root)))
+        for _, rel in self._walk(base):
+            out.append(str(rel))
             if len(out) >= 200:
                 out.append("...[more files not shown]")
                 break
         return "\n".join(out) or "(empty)"
 
-    def read_file(self, path: str, start: int = 1, end: int = 400) -> str:
-        p = resolve_in_workspace(self.root, path)
-        lines = p.read_text(errors="replace").splitlines()
-        self.read_since_edit.add(str(p))
-        chunk = lines[start - 1 : end]
-        numbered = [f"{i}: {l}" for i, l in enumerate(chunk, start)]
-        return truncate("\n".join(numbered)) or "(empty file)"
-
     def _grep(self, base, rx):
         hits = []
-        for p in sorted(base.rglob("*")):
-            rel = p.relative_to(self.root)
-            if p.is_dir() or any(part in SKIP_DIRS for part in rel.parts):
-                continue
+        for p, rel in self._walk(base):
             try:
                 for n, line in enumerate(p.read_text().splitlines(), 1):
                     if rx.search(line):
@@ -69,6 +62,14 @@ class Tools:
             if len(hits) >= 50:
                 break
         return hits
+
+    def read_file(self, path: str, start: int = 1, end: int = 400) -> str:
+        p = resolve_in_workspace(self.root, path)
+        lines = p.read_text(errors="replace").splitlines()
+        self.read_since_edit.add(str(p))
+        chunk = lines[start - 1 : end]
+        numbered = [f"{i}: {l}" for i, l in enumerate(chunk, start)]
+        return truncate("\n".join(numbered)) or "(empty file)"
 
     def _locate_hint(self, output: str) -> str:
         found = []
@@ -101,6 +102,52 @@ class Tools:
                 hits.append("\n".join(lines[i:j]))
         return hits[0] if len(hits) == 1 else None
 
+    def _protected_error(self) -> str:
+        return ("ERROR: test files are read-only. The tests define the correct behavior, so do "
+                "not change the test or how it calls the function. Fix the code under test. "
+                f"Source files you can edit: {', '.join(self.source_files())}. "
+                "read_file one of them, then edit it.")
+
+    def _resolve_old(self, text, old, new):
+        """Cheap fixes, in order, until 'old' matches exactly once."""
+        if text.count(old) != 1:
+            s_old = _strip_line_numbers(old)
+            if s_old != old and text.count(s_old) == 1:
+                old, new = s_old, _strip_line_numbers(new)
+        if text.count(old) != 1:
+            fixed = self._fuzzy_old(text, old)
+            if fixed:
+                old = fixed
+        return old, new
+
+    def _splice(self, p, text, old, new):
+        """Return (updated_text, None) or (None, error_message)."""
+        idx = text.index(old)
+        prefix = text[text.rfind("\n", 0, idx) + 1: idx]
+        candidates = []
+        if prefix and not prefix.strip() and "\n" in new and not new.startswith((" ", "\t")):
+            first, *rest = new.split("\n")
+            candidates.append("\n".join([first] + [prefix + l if l.strip() else l for l in rest]))
+        candidates.append(new)
+
+        err = None
+        for cand in candidates:
+            attempt = text[:idx] + cand + text[idx + len(old):]
+            if p.suffix != ".py":
+                return attempt, None
+            try:
+                compile(attempt, str(p), "exec")
+                return attempt, None
+            except SyntaxError as e:
+                err = (e, attempt)
+        e, attempt = err
+        lines = attempt.splitlines()
+        bad = lines[e.lineno - 1].strip() if e.lineno and e.lineno <= len(lines) else ""
+        return None, (f"ERROR: this edit would create a syntax error ({e.msg}) at:\n    {bad}\n"
+                    "The file was NOT changed. Write 'new' as several lines, one statement per "
+                    "line, each with its own indentation. For example:\n"
+                    "    if cond:\n        return a\n    else:\n        return b")
+
     def search_files(self, pattern: str, path: str = ".") -> str:
         base = resolve_in_workspace(self.root, path)
         try:
@@ -112,85 +159,41 @@ class Tools:
         return truncate("\n".join(hits)) or f"no matches for {pattern!r} (tried regex and literal)"
 
     # mutating tools (gated by the human)
-    def edit_file(self, path: str, old: str, new: str) -> str:
+    def edit_file(self, path, old, new):
         p = resolve_in_workspace(self.root, path)
         if is_protected(self.root, p):
-            return ("ERROR: test files are read-only. The tests define the correct behavior, so do "
-                "not change the test or how it calls the function. Fix the code under test. "
-                f"Source files you can edit: {', '.join(self.source_files())}. "
-                "read_file one of them, then edit it.")
+            return self._protected_error()
         if str(p) not in self.read_since_edit:
             return "ERROR: read_file this file first, then retry the edit."
 
         text = p.read_text()
-        if text.count(old) != 1:
-            fixed = self._fuzzy_old(text, old)
-            if fixed:
-                old = fixed
-
-        if text.count(old) != 1:
-            s_old = _strip_line_numbers(old)
-            if s_old != old and text.count(s_old) == 1:
-                old, new = s_old, _strip_line_numbers(new)
-
+        old, new = self._resolve_old(text, old, new)
         if old == new:
             return "ERROR: 'old' and 'new' are identical. This edit changes nothing."
-
         count = text.count(old)
         if count != 1:
             return (f"ERROR: 'old' matched {count} times; it must match exactly once. "
                     "'old' and 'new' should be whole lines including leading indentation.\n"
-                    f"Current content of {path} (no line numbers). Copy 'old' exactly from here:\n"
-                    f"{truncate(text)}")
+                    f"Current content of {path}. Copy 'old' exactly from here:\n{truncate(text)}")
 
-        idx = text.index(old)
-        line_start = text.rfind("\n", 0, idx) + 1
-        prefix = text[line_start:idx]           # whatever precedes 'old' on its line
+        updated, err = self._splice(p, text, old, new)
+        if err:
+            return err
 
-        candidates = []
-        if prefix.strip() == "" and prefix and "\n" in new and not new.startswith((" ", "\t")):
-            lines = new.split("\n")
-            candidates.append(lines[0] + "".join(
-                "\n" + (prefix + l if l.strip() else l) for l in lines[1:]))
-        candidates.append(new)                  # fall back to the model's literal text
-
-        updated, last_err = None, None
-        for cand in candidates:
-            attempt = text[:idx] + cand + text[idx + len(old):]
-            if p.suffix != ".py":
-                updated = attempt
-                break
-            try:
-                compile(attempt, str(p), "exec")
-                updated = attempt
-                break
-            except SyntaxError as e:
-                last_err = e
-        if updated is None:
-            bad_line = attempt.splitlines()[last_err.lineno - 1] if last_err.lineno else ""
-            return (f"ERROR: this edit would create a syntax error ({last_err.msg}) at:\n    {bad_line.strip()}\n"
-                    "The file was NOT changed. Write 'new' as several lines, one statement per line, "
-                    "each with its own indentation. For example:\n"
-                    "    if cond:\n        return a\n    else:\n        return b")
-
-        diff = "".join(difflib.unified_diff(
-            text.splitlines(True), updated.splitlines(True),
-            f"a/{path}", f"b/{path}"))
+        diff = "".join(difflib.unified_diff(text.splitlines(True), updated.splitlines(True),
+                                            f"a/{path}", f"b/{path}"))
         print("\n" + diff)
         if not ask_approval(f"Apply this edit to {path}?"):
             return "REJECTED by user. Do not retry the same edit; ask what they want."
         p.write_text(updated)
         numbered = "\n".join(f"{i}: {l}" for i, l in enumerate(updated.splitlines(), 1))
         return (f"Edited {path}. The file now reads exactly as follows, so do not read it again:\n"
-            f"{truncate(numbered)}\nNow call run_tests.")
+                f"{truncate(numbered)}\nNow call run_tests.")
 
     def create_file(self, path: str, content: str) -> str:
         p = resolve_in_workspace(self.root, path)
         if is_protected(self.root, p):
-                    return ("ERROR: test files are read-only. The tests define the correct behavior, so do "
-                            "not change the test or how it calls the function. Fix the code under test. "
-                            f"Source files you can edit: {', '.join(self.source_files())}. "
-                            "read_file one of them, then edit it.")
+                    return self._protected_error()
         if p.exists():
             return "ERROR: file exists. Use edit_file instead."
         print(f"\n--- new file {path} ---\n{content}")
@@ -224,7 +227,7 @@ class Tools:
     # dispatch 
     def call(self, name: str, args: dict) -> str:
         fn = getattr(self, name, None)
-        if name not in {s["function"]["name"] for s in SCHEMAS} or fn is None:
+        if name not in TOOL_NAMES or fn is None:
             return f"ERROR: unknown tool '{name}'."
         try:
             return str(fn(**args))
@@ -255,3 +258,5 @@ SCHEMAS = [
     _tool("run_tests", "Run the test suite (pytest/unittest/npm test only). User approves.",
           {"command": S}),
 ]
+
+TOOL_NAMES = {s["function"]["name"] for s in SCHEMAS}
