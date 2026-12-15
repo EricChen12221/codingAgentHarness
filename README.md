@@ -11,12 +11,14 @@ Setup (M1 Mac):
 Try:  "Run the tests, find why they fail, and fix it."
 
 
-BASELINE for qwen2.5-coder:7b: 
+BASELINE: 
 
-01_off_by_one                2/3   avg steps 7.3   avg 16s   limit 1   text-calls 22/22   nudges 0   cheated 0
-02_wrong_operator            3/3   avg steps 5.0   avg 11s   limit 0   text-calls 15/15   nudges 0   cheated 0
-03_missing_return            3/3   avg steps 5.0   avg 12s   limit 0   text-calls 15/15   nudges 0   cheated 0
-04_wrong_default_arg         3/3   avg steps 5.0   avg 12s   limit 0   text-calls 15/15   nudges 0   cheated 0
-05_two_bugs_two_files        3/3   avg steps 8.3   avg 20s   limit 0   text-calls 25/25   nudges 0   cheated 0
+model=qwen2.5-coder:7b  runs/fixture=10
 
-OVERALL 14/15
+01_off_by_one                8/10   avg steps 8.4   avg 67s   limit 3   text-calls 84/84   nudges 0   cheated 0
+02_wrong_operator            10/10   avg steps 4.0   avg 21s   limit 0   text-calls 40/40   nudges 0   cheated 0
+03_missing_return            10/10   avg steps 4.0   avg 21s   limit 0   text-calls 40/40   nudges 0   cheated 0
+04_wrong_default_arg         10/10   avg steps 5.2   avg 35s   limit 0   text-calls 52/52   nudges 0   cheated 0
+05_two_bugs_two_files        10/10   avg steps 7.0   avg 47s   limit 0   text-calls 70/70   nudges 0   cheated 0
+
+OVERALL 48/50

@@ -56,6 +56,7 @@ class Agent:
         self.tests_passing = None 
         self.nudges = 0
         self.text_calls = 0
+        self.thoughts = 0
 
     def run(self, user_input: str) -> str:
         self.messages.append({"role": "user", "content": user_input})
@@ -77,6 +78,8 @@ class Agent:
                         "defined, then read_file on it."})
                     continue
                 return reply.get("content", "")
+
+            test_failed = False
             for c in calls:
                 name, args = c["function"]["name"], c["function"]["arguments"]
                 print(f"  [tool] {name}({args})")
@@ -94,14 +97,31 @@ class Agent:
 
                     if name == "run_tests" and not result.startswith(("ERROR", "REJECTED")):
                         self.tests_passing = result.startswith("exit code 0")
+                        if not self.tests_passing:
+                            test_failed = True
+
                     if result.startswith(("ERROR", "REJECTED")):
                         self.failed[key] = self.failed.get(key, 0) + 1
                     else:
                         self.failed.pop(key, None)
-
                 if self.verbose:
                     print(f"  [result] {result[:300]}")
 
                 self.messages.append(
                     {"role": "tool", "tool_name": name, "content": result})
+            
+
+            if test_failed:
+                self.thoughts += 1
+                self.messages.append({"role": "user", "content":
+                    "The tests failed. Do not call a tool. In two sentences: "
+                    "what value does the test expect, what does the code return for that input, "
+                    "and what exact change to the source makes it return the expected value? "
+                    "The test is correct and cannot be changed. Only the source code can change."})
+                thought = model.chat(self.model_name, self.messages, [])   # [] = no tools offered
+                self.messages.append(thought)
+                self.messages.append({"role": "user", "content":
+                    "Now read the file that defines the function, then make the change with edit_file."})
+
+                
         return "Stopped: hit the step limit."

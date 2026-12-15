@@ -64,3 +64,15 @@ with tempfile.TemporaryDirectory() as tmp:
     agent.run("Run the tests, find the bugs and fix them")
     print(f"[loop] nudges={agent.nudges} (expect 3), text_calls={agent.text_calls} (expect 1), "
           f"steps={agent.steps} (expect 1)")
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root / "calc.py").write_text("def average(nums):\n    return sum(nums) / len(nums)\n")
+    (root / "mult.py").write_text("def multiply(a, b):\n    return 0.75\n")
+    (root / "test_calc.py").write_text(
+        "from calc import average\nfrom mult import multiply\n\n"
+        "def test_average():\n    assert average([2, 4, 6]) == 4\n\n"
+        "def test_multiply():\n    assert multiply(3, 4) == 12\n")
+    t = Tools(str(root))
+    out = t.run_tests("python -m pytest -q")
+    show("expect exit code 1, then 'Where to look: multiply is defined in mult.py.'", out[-400:])

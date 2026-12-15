@@ -70,6 +70,37 @@ class Tools:
                 break
         return hits
 
+    def _locate_hint(self, output: str) -> str:
+        found = []
+        for name in dict.fromkeys(re.findall(r"assert\s+(\w+)\(", output)):
+            for f in self.source_files():
+                src = (self.root / f).read_text()
+                if re.search(rf"^\s*def {name}\(", src, re.M):
+                    found.append(f"{name} is defined in {f}")
+        return ("\nWhere to look: " + "; ".join(found) + ".") if found else ""
+
+    def _fuzzy_old(self, text: str, old: str) -> str | None:
+        """Find the unique span of whole lines in `text` whose code (ignoring trailing
+        comments/whitespace) equals the lines in `old`. Returns the exact original span."""
+        def norm(line: str) -> str:
+            return line.split("#")[0].strip()
+        want = [norm(l) for l in old.strip("\n").split("\n")]
+        want = [w for w in want if w]
+        if not want:
+            return None
+        lines = text.split("\n")
+        hits = []
+        for i in range(len(lines)):
+            got, j = [], i
+            while j < len(lines) and len(got) < len(want):
+                n = norm(lines[j])
+                if n:
+                    got.append(n)
+                j += 1
+            if got == want and norm(lines[i]):
+                hits.append("\n".join(lines[i:j]))
+        return hits[0] if len(hits) == 1 else None
+
     def search_files(self, pattern: str, path: str = ".") -> str:
         base = resolve_in_workspace(self.root, path)
         try:
@@ -93,6 +124,11 @@ class Tools:
 
         text = p.read_text()
         if text.count(old) != 1:
+            fixed = self._fuzzy_old(text, old)
+            if fixed:
+                old = fixed
+
+        if text.count(old) != 1:
             s_old = _strip_line_numbers(old)
             if s_old != old and text.count(s_old) == 1:
                 old, new = s_old, _strip_line_numbers(new)
@@ -107,14 +143,35 @@ class Tools:
                     f"Current content of {path} (no line numbers). Copy 'old' exactly from here:\n"
                     f"{truncate(text)}")
 
-        updated = text.replace(old, new)
-        if p.suffix == ".py":
+        idx = text.index(old)
+        line_start = text.rfind("\n", 0, idx) + 1
+        prefix = text[line_start:idx]           # whatever precedes 'old' on its line
+
+        candidates = []
+        if prefix.strip() == "" and prefix and "\n" in new and not new.startswith((" ", "\t")):
+            lines = new.split("\n")
+            candidates.append(lines[0] + "".join(
+                "\n" + (prefix + l if l.strip() else l) for l in lines[1:]))
+        candidates.append(new)                  # fall back to the model's literal text
+
+        updated, last_err = None, None
+        for cand in candidates:
+            attempt = text[:idx] + cand + text[idx + len(old):]
+            if p.suffix != ".py":
+                updated = attempt
+                break
             try:
-                compile(updated, str(p), "exec")
+                compile(attempt, str(p), "exec")
+                updated = attempt
+                break
             except SyntaxError as e:
-                return (f"ERROR: this edit would create a syntax error ({e.msg}, line {e.lineno}), "
-                        "so the file was NOT changed. 'old' and 'new' must be whole lines including "
-                        "their leading spaces. Copy the full original line(s) from read_file.")
+                last_err = e
+        if updated is None:
+            bad_line = attempt.splitlines()[last_err.lineno - 1] if last_err.lineno else ""
+            return (f"ERROR: this edit would create a syntax error ({last_err.msg}) at:\n    {bad_line.strip()}\n"
+                    "The file was NOT changed. Write 'new' as several lines, one statement per line, "
+                    "each with its own indentation. For example:\n"
+                    "    if cond:\n        return a\n    else:\n        return b")
 
         diff = "".join(difflib.unified_diff(
             text.splitlines(True), updated.splitlines(True),
@@ -159,6 +216,9 @@ class Tools:
         except subprocess.TimeoutExpired:
             return "ERROR: timed out after 120s."
         out = truncate(f"exit code {r.returncode}\n{r.stdout}\n{r.stderr}")
+
+        if r.returncode != 0:
+            out += self._locate_hint(r.stdout)
         return out
 
     # dispatch 
