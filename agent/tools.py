@@ -22,33 +22,20 @@ def _strip_line_numbers(s: str) -> str:
         return "\n".join(_LINENO.sub("", l, count=1) for l in lines)
     return s
 
-def _walk(self, base=None):
-    """Yield (path, relative_path) for every file, pruning SKIP_DIRS."""
-    base = base or self.root
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
-        for f in sorted(filenames):
-            p = Path(dirpath) / f
-            yield p, p.relative_to(self.root)
-
 class Tools:
     def __init__(self, root: str):
         self.root = Path(root).resolve()
         self.read_since_edit = set()
 
-    def source_files(self) -> list[str]:
-        return [str(rel) for p, rel in self._walk()
-                if p.suffix == ".py" and not is_protected(self.root, p)]
-
-    def list_files(self, path: str = ".") -> str:
-        base = resolve_in_workspace(self.root, path)
-        out = []
-        for _, rel in self._walk(base):
-            out.append(str(rel))
-            if len(out) >= 200:
-                out.append("...[more files not shown]")
-                break
-        return "\n".join(out) or "(empty)"
+    
+    def _walk(self, base=None):
+        """Yield (path, relative_path) for every file, pruning SKIP_DIRS."""
+        base = base or self.root
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+            for f in sorted(filenames):
+                p = Path(dirpath) / f
+                yield p, p.relative_to(self.root)
 
     def _grep(self, base, rx):
         hits = []
@@ -62,14 +49,6 @@ class Tools:
             if len(hits) >= 50:
                 break
         return hits
-
-    def read_file(self, path: str, start: int = 1, end: int = 400) -> str:
-        p = resolve_in_workspace(self.root, path)
-        lines = p.read_text(errors="replace").splitlines()
-        self.read_since_edit.add(str(p))
-        chunk = lines[start - 1 : end]
-        numbered = [f"{i}: {l}" for i, l in enumerate(chunk, start)]
-        return truncate("\n".join(numbered)) or "(empty file)"
 
     def _locate_hint(self, output: str) -> str:
         found = []
@@ -147,6 +126,28 @@ class Tools:
                     "The file was NOT changed. Write 'new' as several lines, one statement per "
                     "line, each with its own indentation. For example:\n"
                     "    if cond:\n        return a\n    else:\n        return b")
+
+    def source_files(self) -> list[str]:
+        return [str(rel) for p, rel in self._walk()
+                if p.suffix == ".py" and not is_protected(self.root, p)]
+
+    def list_files(self, path: str = ".") -> str:
+        base = resolve_in_workspace(self.root, path)
+        out = []
+        for _, rel in self._walk(base):
+            out.append(str(rel))
+            if len(out) >= 200:
+                out.append("...[more files not shown]")
+                break
+        return "\n".join(out) or "(empty)"
+
+    def read_file(self, path: str, start: int = 1, end: int = 400) -> str:
+        p = resolve_in_workspace(self.root, path)
+        lines = p.read_text(errors="replace").splitlines()
+        self.read_since_edit.add(str(p))
+        chunk = lines[start - 1 : end]
+        numbered = [f"{i}: {l}" for i, l in enumerate(chunk, start)]
+        return truncate("\n".join(numbered)) or "(empty file)"
 
     def search_files(self, pattern: str, path: str = ".") -> str:
         base = resolve_in_workspace(self.root, path)
