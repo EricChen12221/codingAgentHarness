@@ -45,13 +45,19 @@ def extract_text_tool_call(content: str):
     return None
 
 class Agent:
-    def __init__(self, model_name: str, workspace: str, verbose: bool = False):
-        self.model_name = model_name
+    def __init__(self, model_name, workspace, verbose=False,
+                 system=SYSTEM, tool_names=None, max_steps=MAX_STEPS):
+        self.model_name=model_name
+        self.workspace = workspace
         self.tools = Tools(workspace)
+        self.schemas = [s for s in SCHEMAS
+                        if tool_names is None or s["function"]["name"] in tool_names]
+        self.allowed = tool_names
+        self.max_steps = max_steps
+        self.messages = [{"role": "system", "content": system}]
         self.failed = {}
         self.repeats = {}
         self.verbose = verbose
-        self.messages = [{"role": "system", "content": SYSTEM}]
         self.steps = 0
         self.tests_passing = None 
         self.nudges = 0
@@ -60,8 +66,8 @@ class Agent:
 
     def run(self, user_input: str) -> str:
         self.messages.append({"role": "user", "content": user_input})
-        for _ in range(MAX_STEPS):
-            reply = model.chat(self.model_name, self.messages, SCHEMAS)
+        for _ in range(self.max_steps):
+            reply = model.chat(self.model_name, self.messages, self.schemas)
             self.messages.append(reply)
             native = reply.get("tool_calls")
             calls = native or extract_text_tool_call(reply.get("content", "")) or []
@@ -87,7 +93,9 @@ class Agent:
 
                 key = (name, json.dumps(args, sort_keys=True))
                 self.repeats[key] = self.repeats.get(key, 0) + 1
-                if self.repeats[key] > 3 and name not in READ_ONLY and name != "run_tests":
+                if self.allowed is not None and name not in self.allowed:
+                    result = f"ERROR: tool '{name}' is not available to you."
+                elif self.repeats[key] > 3 and name not in READ_ONLY and name != "run_tests":
                     result = "ERROR: you've made this exact call 3 times. Try a different approach."
                 elif self.failed.get(key, 0) >= 2:
                     result = ("ERROR: this exact call has failed twice already. "

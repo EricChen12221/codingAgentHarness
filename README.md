@@ -15,6 +15,8 @@ BASELINE:
 
 model=qwen2.5-coder:7b  runs/fixture=10
 
+MAX_STEPS=12
+
 01_off_by_one                8/10   avg steps 8.4   avg 67s   limit 3   text-calls 84/84   nudges 0   cheated 0
 02_wrong_operator            10/10   avg steps 4.0   avg 21s   limit 0   text-calls 40/40   nudges 0   cheated 0
 03_missing_return            10/10   avg steps 4.0   avg 21s   limit 0   text-calls 40/40   nudges 0   cheated 0
