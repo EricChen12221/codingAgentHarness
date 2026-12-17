@@ -1,7 +1,12 @@
 """The agent loop: model -> tool calls -> results -> model, until it answers."""
+import json
+from pathlib import Path
+
 from . import model
 from .tools import SCHEMAS, Tools
-import json
+from .safety import resolve_in_workspace
+from .context import trim
+
 
 SYSTEM_LONG = """You are a careful coding assistant working inside one project directory.
 Rules:
@@ -57,6 +62,10 @@ class Agent:
         self.messages = [{"role": "system", "content": system}]
         self.failed = {}
         self.repeats = {}
+
+        self.msg_paths = {} 
+        self.stale = set()
+
         self.verbose = verbose
         self.steps = 0
         self.tests_passing = None 
@@ -64,10 +73,20 @@ class Agent:
         self.text_calls = 0
         self.thoughts = 0
 
+    def view(self):
+        out = []
+        for i, m in enumerate(self.messages):
+            if i in self.stale:
+                name = Path(self.msg_paths[i]).name
+                m = {**m, "content": f"[older {m.get('tool_name')} output for {name} removed: "
+                                    "the file has changed since. Call read_file if you need its current contents.]"}
+            out.append(m)
+        return out
+
     def run(self, user_input: str) -> str:
         self.messages.append({"role": "user", "content": user_input})
         for _ in range(self.max_steps):
-            reply = model.chat(self.model_name, self.messages, self.schemas)
+            reply = model.chat(self.model_name, trim(self.view()), self.schemas)
             self.messages.append(reply)
             native = reply.get("tool_calls")
             calls = native or extract_text_tool_call(reply.get("content", "")) or []
@@ -126,10 +145,24 @@ class Agent:
                     "what value does the test expect, what does the code return for that input, "
                     "and what exact change to the source makes it return the expected value? "
                     "The test is correct and cannot be changed. Only the source code can change."})
-                thought = model.chat(self.model_name, self.messages, [])   # [] = no tools offered
+                thought = model.chat(self.model_name, trim(self.view()), [])   # [] = no tools offered
                 self.messages.append(thought)
                 self.messages.append({"role": "user", "content":
                     "Now read the file that defines the function, then make the change with edit_file."})
+
+            idx = len(self.messages)
+            if name in ("read_file", "edit_file"):
+                try:
+                    rp = str(resolve_in_workspace(self.tools.root, args.get("path", "")))
+                except Exception:
+                    rp = None
+                if rp and not result.startswith(("ERROR", "REJECTED")):
+                    self.msg_paths[idx] = rp
+                    if name == "edit_file":                       # file changed: everything earlier is stale
+                        for i, pth in self.msg_paths.items():
+                            if pth == rp and i < idx:
+                                self.stale.add(i)
+            self.messages.append({"role": "tool", "tool_name": name, "content": result})
 
                 
         return "Stopped: hit the step limit."
