@@ -12,6 +12,8 @@ from .safety import (SKIP_DIRS, ask_approval, command_allowed,
                      resolve_in_workspace, is_protected, truncate)
 
 
+MAX_READ_LINES = 120
+
 _LINENO = re.compile(r"^\d+: ")
 
 def _strip_line_numbers(s: str) -> str:
@@ -126,6 +128,19 @@ class Tools:
                     "The file was NOT changed. Write 'new' as several lines, one statement per "
                     "line, each with its own indentation. For example:\n"
                     "    if cond:\n        return a\n    else:\n        return b")
+    
+    def _changed_region(self, before: str, after: str, context: int = 3):
+        a, b = before.splitlines(), after.splitlines()
+        start = 0
+        while start < min(len(a), len(b)) and a[start] == b[start]:
+            start += 1
+        end_a, end_b = len(a), len(b)
+        while end_a > start and end_b > start and a[end_a - 1] == b[end_b - 1]:
+            end_a -= 1
+            end_b -= 1
+        lo, hi = max(0, start - context), min(len(b), end_b + context)
+        body = "\n".join(f"{i}: {l}" for i, l in enumerate(b[lo:hi], lo + 1))
+        return lo + 1, hi, body
 
     def source_files(self) -> list[str]:
         return [str(rel) for p, rel in self._walk()
@@ -141,13 +156,18 @@ class Tools:
                 break
         return "\n".join(out) or "(empty)"
 
-    def read_file(self, path: str, start: int = 1, end: int = 400) -> str:
+    def read_file(self, path: str, start: int = 1, end: int | None = None) -> str:
         p = resolve_in_workspace(self.root, path)
         lines = p.read_text(errors="replace").splitlines()
         self.read_since_edit.add(str(p))
-        chunk = lines[start - 1 : end]
-        numbered = [f"{i}: {l}" for i, l in enumerate(chunk, start)]
-        return truncate("\n".join(numbered)) or "(empty file)"
+        total = len(lines)
+        start = max(1, int(start))
+        end = min(total, int(end) if end else total, start + MAX_READ_LINES - 1)
+        out = "\n".join(f"{i}: {l}" for i, l in enumerate(lines[start - 1:end], start))
+        if end < total:
+            out += (f"\n[showing lines {start}-{end} of {total}. "
+                    f"Call read_file with start={end + 1} to continue.]")
+        return truncate(out) or "(empty file)"
 
     def search_files(self, pattern: str, path: str = ".") -> str:
         base = resolve_in_workspace(self.root, path)
@@ -187,9 +207,13 @@ class Tools:
         if not ask_approval(f"Apply this edit to {path}?"):
             return "REJECTED by user. Do not retry the same edit; ask what they want."
         p.write_text(updated)
-        numbered = "\n".join(f"{i}: {l}" for i, l in enumerate(updated.splitlines(), 1))
-        return (f"Edited {path}. The file now reads exactly as follows, so do not read it again:\n"
-                f"{truncate(numbered)}\nNow call run_tests.")
+        if len(updated.splitlines()) <= 40:            # small file: keep the current message exactly
+            numbered = "\n".join(f"{i}: {l}" for i, l in enumerate(updated.splitlines(), 1))
+            return (f"Edited {path}. The file now reads exactly as follows, so do not read it again:\n"
+                    f"{truncate(numbered)}\nNow call run_tests.")
+        lo, hi, body = self._changed_region(text, updated)
+        return (f"Edited {path}. Lines {lo}-{hi} now read:\n{body}\n"
+                "The rest of the file is unchanged. Now call run_tests.")
 
     def create_file(self, path: str, content: str) -> str:
         p = resolve_in_workspace(self.root, path)
@@ -247,7 +271,7 @@ def _tool(name, desc, props, required=()):
 S = {"type": "string"}
 SCHEMAS = [
     _tool("list_files", "List files in the project.", {"path": S}),
-    _tool("read_file", "Read a file with line numbers.",
+    _tool("read_file", "Read a file with line numbers (max 120 lines per call; use start/end for more).",
           {"path": S, "start": {"type": "integer"}, "end": {"type": "integer"}}, ["path"]),
     _tool("search_files", "Regex search across project files.",
           {"pattern": S, "path": S}, ["pattern"]),

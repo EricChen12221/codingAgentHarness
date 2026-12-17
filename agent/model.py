@@ -4,6 +4,7 @@ import urllib.request
 import urllib.error
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
+last_prompt_tokens = 0
 
 
 class ModelError(RuntimeError):
@@ -11,20 +12,24 @@ class ModelError(RuntimeError):
 
 
 def chat(model: str, messages: list[dict], tools: list[dict]) -> dict:
+    global last_prompt_tokens
     payload = {
         "model": model,
         "messages": messages,
-        "tools": tools,
         "stream": False,
         "options": {"temperature": 0.2, "num_ctx": 8192, "num_predict": 1024},
     }
+    if tools:                                   # some Ollama versions dislike "tools": []
+        payload["tools"] = tools
     req = urllib.request.Request(
-        OLLAMA_URL,
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
-    )
+        OLLAMA_URL, data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=180) as resp:
-            return json.loads(resp.read())["message"]
+            data = json.loads(resp.read())
+        last_prompt_tokens = data.get("prompt_eval_count", 0)
+        return data["message"]
     except (urllib.error.URLError, OSError) as e:
-        raise ModelError(f"Can't reach Ollama at {OLLAMA_URL}. Is it running? ({e})")
+        raise ModelError(f"Model call failed ({type(e).__name__}): {e}")
+    except (KeyError, json.JSONDecodeError) as e:
+        raise ModelError(f"Unexpected response from Ollama: {e}")

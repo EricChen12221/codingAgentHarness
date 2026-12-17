@@ -39,7 +39,7 @@ def truncate(text: str) -> str:
         return text
     half = MAX_OUTPUT_CHARS // 2
     return (text[:half]
-            + f"\n...[truncated {len(text) - MAX_OUTPUT_CHARS} chars]...\n"
+            + f"\n...[{len(text) - MAX_OUTPUT_CHARS} chars cut]...\n"
             + text[-half:])
 
 

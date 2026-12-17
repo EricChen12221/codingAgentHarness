@@ -76,3 +76,14 @@ with tempfile.TemporaryDirectory() as tmp:
     t = Tools(str(root))
     out = t.run_tests("python -m pytest -q")
     show("expect exit code 1, then 'Where to look: multiply is defined in mult.py.'", out[-400:])
+    
+with tempfile.TemporaryDirectory() as tmp:
+     root = Path(tmp)
+     big = "\n".join(f"x{i} = {i}" for i in range(300)) + "\n"
+     (root / "big.py").write_text(big)
+     show("big read -> expect 'showing lines 1-120 of 300'", t.read_file("big.py")[-120:])
+     show("next page -> expect lines 121-240", t.read_file("big.py", start=121)[-120:])
+     show("big edit -> expect short region message, no x250", 
+          t.edit_file("big.py", "x5 = 5", "x5 = 55"))
+     show("truncate keeps tail -> expect True", 
+          "chars cut" in safety.truncate("a" * 20000) and safety.truncate("a" * 20000 + "END").endswith("END"))
