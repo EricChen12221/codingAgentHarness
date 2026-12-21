@@ -3,8 +3,9 @@ import json
 from pathlib import Path
 
 from . import model
-from .tools import SCHEMAS, Tools
-from .safety import resolve_in_workspace
+from .context import trim
+from .tools import BASE_TOOLS, NAV_TOOLS, SCHEMAS, Tools
+from .safety import resolve_in_workspace, truncate
 
 SYSTEM_SHORT = """You are a coding assistant working inside one project directory.
 - Test files are read-only. Fix the source code so the tests pass.
@@ -24,7 +25,9 @@ NUDGE_PROMPT = ("The tests are still failing, so you are not done. Do not descri
                 "function is defined, then read_file on it.")
 
 MAX_STEPS = 12
-READ_ONLY = {"list_files", "read_file", "search_files"}
+READ_ONLY = {"list_files", "read_file", "search_files"} | NAV_TOOLS
+CTX_FRACTION = 0.62          # send at most this share of num_ctx; the rest is schemas + reply
+VERIFY_CHARS = 2500          # cap on the test output appended to an edit result
 
 
 def extract_text_tool_call(content: str):
@@ -45,13 +48,15 @@ def extract_text_tool_call(content: str):
 
 class Agent:
     def __init__(self, model_name, workspace, verbose=False, system=SYSTEM,
-                 tool_names=None, max_steps=MAX_STEPS, stop_on_pass=True, think_after=0):
+                 tool_names=None, max_steps=MAX_STEPS, stop_on_pass=True, 
+                 think_after=0, nav=False, hint=True, trace=False):
         self.model_name = model_name
         self.workspace = workspace
-        self.tools = Tools(workspace)
-        self.schemas = [s for s in SCHEMAS
-                        if tool_names is None or s["function"]["name"] in tool_names]
-        self.allowed = tool_names
+        self.tools = Tools(workspace, hint=hint, trace=trace)
+        if tool_names is None:
+            tool_names = BASE_TOOLS | (NAV_TOOLS if nav else set())
+        self.allowed = set(tool_names)
+        self.schemas = [s for s in SCHEMAS if s["function"]["name"] in self.allowed]
         self.max_steps = max_steps
         self.stop_on_pass = stop_on_pass      # end the run as soon as the tests go green
         self.think_after = think_after        # 0 = never; N = think after N failing runs in a row
@@ -86,9 +91,12 @@ class Agent:
         return out
 
     def _chat(self, tools):
-        reply = model.chat(self.model_name, self.view(), tools)
+        budget = int(model.NUM_CTX * CTX_FRACTION)
+        reply = model.chat(self.model_name, trim(self.view(), budget), tools)
         self.model_calls += 1
         self.max_prompt_tokens = max(self.max_prompt_tokens, model.last_prompt_tokens)
+        if model.last_prompt_tokens > 0.85 * model.NUM_CTX:
+            self.overflows += 1
         return reply
 
     def _record_tests(self, result: str) -> bool:
@@ -138,9 +146,9 @@ class Agent:
                 else:
                     result = self.tools.call(name, args)
 
-                    if (name == "edit_file" and result.startswith("Edited")
-                            and (self.allowed is None or "run_tests" in self.allowed)):
-                        verify = self.tools.call("run_tests", {})
+                    #auto-verify
+                    if name == "edit_file" and result.startswith("Edited") and "run_tests" in self.allowed:
+                        verify = truncate(self.tools.call("run_tests", {}), VERIFY_CHARS)
                         result = (result.replace("Now call run_tests.", "").rstrip()
                                   + "\n\nTests after your edit:\n" + verify)
                         if self._record_tests(verify):
@@ -157,6 +165,7 @@ class Agent:
                 if self.verbose:
                     print(f"  [result] {result[:300]}")
 
+                #Remember which file each read/edit result describes
                 idx = len(self.messages)
                 if name in ("read_file", "edit_file") and not result.startswith(("ERROR", "REJECTED")):
                     try:
