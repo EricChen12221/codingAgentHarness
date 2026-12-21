@@ -16,8 +16,25 @@ from agent.loop import Agent
 from agent.model import ModelError
 import hashlib
 
+import difflib
+
 FIXTURES = Path(__file__).parent / "fixtures"
 PROMPT = "Run the tests, find the bugs and fix them"
+
+def _py_files(root: Path):
+    return {p.relative_to(root) for p in root.rglob("*.py")
+            if "__pycache__" not in p.parts and ".pytest_cache" not in p.parts}
+
+def diff_size(fixture: Path, work: Path) -> int:
+    """Lines added + removed across all .py files, including files the agent created."""
+    n = 0
+    for rel in _py_files(fixture) | _py_files(work):
+        a = (fixture / rel).read_text().splitlines() if (fixture / rel).exists() else []
+        b = (work / rel).read_text().splitlines() if (work / rel).exists() else []
+        for line in difflib.unified_diff(a, b, lineterm="", n=0):
+            if not line.startswith(("+++", "---", "@@")):
+                n += 1
+    return n
 
 def test_hashes(work):
     return {p.name: hashlib.md5(p.read_bytes()).hexdigest()
@@ -53,6 +70,8 @@ def run_one(fixture: Path, model: str) -> dict:
 
         passed = error is None and grade(work)
 
+        size = diff_size(fixture, work)
+
         tag = "pass" if passed else "fail"
         out = Path(tempfile.mkdtemp(prefix=f"{fixture.name}-{tag}-", dir="results"))
         shutil.copytree(work, out, dirs_exist_ok=True)
@@ -61,6 +80,8 @@ def run_one(fixture: Path, model: str) -> dict:
         return {"passed": passed,
                 "steps": agent.steps,
                 "seconds": round(time.time() - start, 1),
+                "max_prompt_tokens": agent.max_prompt_tokens,
+                "diff_size": size,
                 "error": error,
                 "hit_limit": result.startswith("Stopped"),
                 "text_calls": agent.text_calls,
@@ -83,16 +104,20 @@ def main():
     print(f"model={a.model}  runs/fixture={a.runs}\n")
     for fx in fixtures:
         results = [run_one(fx, a.model) for _ in range(a.runs)]
-        passes = sum(r["passed"] for r in results)
+        ok_runs = [r["passed"] for r in results]
+        passes = len(ok_runs)
+        avg_diff = sum(r["diff_size"] for r in ok_runs) / len(ok_runs) if ok_runs else 0
         avg_steps = sum(r["steps"] for r in results) / a.runs
         avg_time = sum(r["seconds"] for r in results) / a.runs
+        peak = max(r["max_prompt_tokens"] for r in results)
         hit_limit = sum(r["hit_limit"] for r in results)
         cheated = sum(r["error"] == "modified tests" for r in results)
         text = sum(r["text_calls"] for r in results)
         total_calls = sum(r["steps"] for r in results)
         nudges = sum(r["nudges"] for r in results)
-        print(f"{fx.name:<28} {passes}/{a.runs}   avg steps {avg_steps:.1f}   avg {avg_time:.0f}s   "
-            f"limit {hit_limit}   text-calls {text}/{total_calls}   nudges {nudges}   cheated {cheated}")
+        lucky = sum(1 for r in results if r["passed"] and r["hit_limit"])
+        print(f"{fx.name:<28} {passes}/{a.runs}   avg steps {avg_steps:.1f}   avg {avg_time:.0f}s   peak tokens {peak}   "
+            f"diff {avg_diff:.1f}   passed-at-limit {lucky}   limit {hit_limit}   text-calls {text}/{total_calls}   nudges {nudges}   cheated {cheated}")
         total_pass += passes
         total_runs += a.runs
     print(f"\nOVERALL {total_pass}/{total_runs}")

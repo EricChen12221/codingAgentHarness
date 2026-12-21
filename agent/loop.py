@@ -63,6 +63,8 @@ class Agent:
         self.failed = {}
         self.repeats = {}
 
+        self.max_prompt_tokens = 0
+
         self.msg_paths = {} 
         self.stale = set()
 
@@ -86,7 +88,8 @@ class Agent:
     def run(self, user_input: str) -> str:
         self.messages.append({"role": "user", "content": user_input})
         for _ in range(self.max_steps):
-            reply = model.chat(self.model_name, trim(self.view()), self.schemas)
+            reply = model.chat(self.model_name, self.view(), self.schemas)
+            self.max_prompt_tokens = max(self.max_prompt_tokens, model.last_prompt_tokens)
             self.messages.append(reply)
             native = reply.get("tool_calls")
             calls = native or extract_text_tool_call(reply.get("content", "")) or []
@@ -108,7 +111,7 @@ class Agent:
             for c in calls:
                 name, args = c["function"]["name"], c["function"]["arguments"]
                 print(f"  [tool] {name}({args})")
-                self.steps += 1 
+                self.steps += 1
 
                 key = (name, json.dumps(args, sort_keys=True))
                 self.repeats[key] = self.repeats.get(key, 0) + 1
@@ -118,7 +121,7 @@ class Agent:
                     result = "ERROR: you've made this exact call 3 times. Try a different approach."
                 elif self.failed.get(key, 0) >= 2:
                     result = ("ERROR: this exact call has failed twice already. "
-                            "Read the file again and change your approach.")
+                              "Read the file again and change your approach.")
                 else:
                     result = self.tools.call(name, args)
 
@@ -131,12 +134,24 @@ class Agent:
                         self.failed[key] = self.failed.get(key, 0) + 1
                     else:
                         self.failed.pop(key, None)
+
                 if self.verbose:
                     print(f"  [result] {result[:300]}")
 
-                self.messages.append(
-                    {"role": "tool", "tool_name": name, "content": result})
-            
+                idx = len(self.messages)                      # index this tool message will get
+                if name in ("read_file", "edit_file") and not result.startswith(("ERROR", "REJECTED")):
+                    try:
+                        rp = str(resolve_in_workspace(self.tools.root, args.get("path", "")))
+                    except Exception:
+                        rp = None
+                    if rp:
+                        self.msg_paths[idx] = rp
+                        if name == "edit_file":               # file changed: earlier results are stale
+                            for i, pth in self.msg_paths.items():
+                                if pth == rp and i < idx:
+                                    self.stale.add(i)
+
+                self.messages.append({"role": "tool", "tool_name": name, "content": result})
 
             if test_failed:
                 self.thoughts += 1
@@ -144,25 +159,12 @@ class Agent:
                     "The tests failed. Do not call a tool. In two sentences: "
                     "what value does the test expect, what does the code return for that input, "
                     "and what exact change to the source makes it return the expected value? "
-                    "The test is correct and cannot be changed. Only the source code can change."})
-                thought = model.chat(self.model_name, trim(self.view()), [])   # [] = no tools offered
+                   "The test is correct and cannot be changed. Only the source code can change."})
+                thought = model.chat(self.model_name, self.view(), [])
+                self.max_prompt_tokens = max(self.max_prompt_tokens, model.last_prompt_tokens)
                 self.messages.append(thought)
                 self.messages.append({"role": "user", "content":
                     "Now read the file that defines the function, then make the change with edit_file."})
-
-            idx = len(self.messages)
-            if name in ("read_file", "edit_file"):
-                try:
-                    rp = str(resolve_in_workspace(self.tools.root, args.get("path", "")))
-                except Exception:
-                    rp = None
-                if rp and not result.startswith(("ERROR", "REJECTED")):
-                    self.msg_paths[idx] = rp
-                    if name == "edit_file":                       # file changed: everything earlier is stale
-                        for i, pth in self.msg_paths.items():
-                            if pth == rp and i < idx:
-                                self.stale.add(i)
-            self.messages.append({"role": "tool", "tool_name": name, "content": result})
 
                 
         return "Stopped: hit the step limit."

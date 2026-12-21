@@ -76,7 +76,7 @@ with tempfile.TemporaryDirectory() as tmp:
     t = Tools(str(root))
     out = t.run_tests("python -m pytest -q")
     show("expect exit code 1, then 'Where to look: multiply is defined in mult.py.'", out[-400:])
-    
+
 with tempfile.TemporaryDirectory() as tmp:
      root = Path(tmp)
      big = "\n".join(f"x{i} = {i}" for i in range(300)) + "\n"
@@ -87,3 +87,12 @@ with tempfile.TemporaryDirectory() as tmp:
           t.edit_file("big.py", "x5 = 5", "x5 = 55"))
      show("truncate keeps tail -> expect True", 
           "chars cut" in safety.truncate("a" * 20000) and safety.truncate("a" * 20000 + "END").endswith("END"))
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    body = "\n".join(f"def f{i}(x):\n    return x + {i}\n" for i in range(120))
+    (root / "calc.py").write_text(body + "\ndef target(x):\n    return x * 2\n")
+    (root / "test_calc.py").write_text("from calc import target\n\ndef test_t():\n    assert target(2) == 5\n")
+    t = Tools(str(root))
+    out = t.run_tests("python -m pytest -q")
+    show("big file -> expect 'target is defined in calc.py (lines 361-362)' plus numbered source", out[-300:])

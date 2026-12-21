@@ -4,6 +4,7 @@ import re
 import shlex
 import subprocess
 import sys
+import ast
 from pathlib import Path
 
 import os
@@ -23,6 +24,9 @@ def _strip_line_numbers(s: str) -> str:
     if nonempty and all(_LINENO.match(l) for l in nonempty):
         return "\n".join(_LINENO.sub("", l, count=1) for l in lines)
     return s
+
+INLINE_MIN_LINES = 40 
+INLINE_MAX_LINES = 30
 
 class Tools:
     def __init__(self, root: str):
@@ -53,13 +57,31 @@ class Tools:
         return hits
 
     def _locate_hint(self, output: str) -> str:
-        found = []
+        short, long_ = [], []
         for name in dict.fromkeys(re.findall(r"assert\s+(\w+)\(", output)):
             for f in self.source_files():
-                src = (self.root / f).read_text()
-                if re.search(rf"^\s*def {name}\(", src, re.M):
-                    found.append(f"{name} is defined in {f}")
-        return ("\nWhere to look: " + "; ".join(found) + ".") if found else ""
+                p = self.root / f
+                src = p.read_text()
+                lines = src.splitlines()
+                try:
+                    tree = ast.parse(src)
+                except SyntaxError:
+                    continue
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+                        if len(lines) <= INLINE_MIN_LINES:
+                            short.append(f"{name} is defined in {f}")
+                        else:
+                            hi = min(node.end_lineno, node.lineno + INLINE_MAX_LINES - 1)
+                            body = "\n".join(f"{i}: {lines[i - 1]}" for i in range(node.lineno, hi + 1))
+                            long_.append(f"{name} is defined in {f} (lines {node.lineno}-{node.end_lineno}):\n{body}")
+                            self.read_since_edit.add(str(p.resolve()))   # the model has seen this code
+        out = ""
+        if short:
+            out += "\nWhere to look: " + "; ".join(short) + "."
+        if long_:
+            out += "\nWhere to look:\n" + "\n".join(long_)
+        return out
 
     def _fuzzy_old(self, text: str, old: str) -> str | None:
         """Find the unique span of whole lines in `text` whose code (ignoring trailing
@@ -165,8 +187,8 @@ class Tools:
         end = min(total, int(end) if end else total, start + MAX_READ_LINES - 1)
         out = "\n".join(f"{i}: {l}" for i, l in enumerate(lines[start - 1:end], start))
         if end < total:
-            out += (f"\n[showing lines {start}-{end} of {total}. "
-                    f"Call read_file with start={end + 1} to continue.]")
+            out += (f"\n[showing lines {start}-{end} of {total}. This is NOT the whole file. "
+                f"To find a function use search_files with 'def name'. To continue: start={end + 1}.]")
         return truncate(out) or "(empty file)"
 
     def search_files(self, pattern: str, path: str = ".") -> str:
@@ -184,8 +206,8 @@ class Tools:
         p = resolve_in_workspace(self.root, path)
         if is_protected(self.root, p):
             return self._protected_error()
-        if str(p) not in self.read_since_edit:
-            return "ERROR: read_file this file first, then retry the edit."
+        #if str(p) not in self.read_since_edit:
+        #    return "ERROR: read_file this file first, then retry the edit."
 
         text = p.read_text()
         old, new = self._resolve_old(text, old, new)
