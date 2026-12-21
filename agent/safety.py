@@ -14,6 +14,12 @@ ALLOWED_COMMANDS = (
     ["npm", "test"],
 )
 
+def resolve_in_workspace(root: Path, rel: str) -> Path:
+    """Resolve a model-supplied path; refuse anything that escapes the workspace."""
+    p = (root / rel).resolve()
+    if p != root and root not in p.parents:
+        raise PermissionError(f"Path escapes workspace: {rel}")
+    return p
 
 def is_protected(root: Path, p: Path) -> bool:
     rel = p.relative_to(root)
@@ -22,24 +28,17 @@ def is_protected(root: Path, p: Path) -> bool:
             or fnmatch(rel.name, "*_test.py")
             or rel.name == "conftest.py")
 
-def resolve_in_workspace(root: Path, rel: str) -> Path:
-    """Resolve a model-supplied path; refuse anything that escapes the workspace."""
-    p = (root / rel).resolve()
-    if p != root and root not in p.parents:
-        raise PermissionError(f"Path escapes workspace: {rel}")
-    return p
-
 
 def command_allowed(argv: list[str]) -> bool:
     return any(argv[: len(a)] == a for a in ALLOWED_COMMANDS)
 
 
-def truncate(text: str) -> str:
+def truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
     if len(text) <= MAX_OUTPUT_CHARS:
         return text
     half = MAX_OUTPUT_CHARS // 2
     return (text[:half]
-            + f"\n...[{len(text) - MAX_OUTPUT_CHARS} chars cut]...\n"
+            + f"\n...[{len(text) - limit} chars cut]...\n"
             + text[-half:])
 
 

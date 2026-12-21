@@ -1,10 +1,12 @@
 """Tool implementations + JSON schemas the model sees."""
+import ast
 import difflib
 import re
 import shlex
 import subprocess
 import sys
-import ast
+import json
+import tempfile
 from pathlib import Path
 
 import os
@@ -13,9 +15,15 @@ from .safety import (SKIP_DIRS, ask_approval, command_allowed,
                      resolve_in_workspace, is_protected, truncate)
 
 
+PLUGIN_DIR = str(Path(__file__).resolve().parent)
+INLINE_MIN_LINES = 40      # files larger than this get the function's source in the test hint
+SMALL_FILE_LINES = 40      # edit errors dump the whole file only up to this size
+MAX_DEF_LINES = 40         # longest function body shown at once
 MAX_READ_LINES = 120
 
 _LINENO = re.compile(r"^\d+: ")
+_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
 
 def _strip_line_numbers(s: str) -> str:
     """Undo the 'N: ' prefixes that read_file adds, if every non-empty line has one."""
@@ -25,15 +33,15 @@ def _strip_line_numbers(s: str) -> str:
         return "\n".join(_LINENO.sub("", l, count=1) for l in lines)
     return s
 
-INLINE_MIN_LINES = 40 
-INLINE_MAX_LINES = 30
-
 class Tools:
-    def __init__(self, root: str):
+    def __init__(self, root: str, hint: bool = True, trace: bool = False):
         self.root = Path(root).resolve()
+        self.hint = hint
+        self.trace = trace
         self.read_since_edit = set()
 
-    
+
+    # file walking
     def _walk(self, base=None):
         """Yield (path, relative_path) for every file, pruning SKIP_DIRS."""
         base = base or self.root
@@ -42,6 +50,41 @@ class Tools:
             for f in sorted(filenames):
                 p = Path(dirpath) / f
                 yield p, p.relative_to(self.root)
+
+    def source_files(self) -> list[str]:
+            return [str(rel) for p, rel in self._walk()
+                    if p.suffix == ".py" and not is_protected(self.root, p)]
+
+    def _parse(self, p: Path):
+        try:
+            src = p.read_text()
+            return src, ast.parse(src)
+        except (SyntaxError, UnicodeDecodeError, OSError):
+            return None, None
+
+    #read-only tools
+    def list_files(self, path: str = ".") -> str:
+        base = resolve_in_workspace(self.root, path)
+        out = []
+        for _, rel in self._walk(base):
+            out.append(str(rel))
+            if len(out) >= 200:
+                out.append("...[more files not shown]")
+                break
+        return "\n".join(out) or "(empty)"
+    
+    def read_file(self, path: str, start: int = 1, end: int | None = None) -> str:
+        p = resolve_in_workspace(self.root, path)
+        lines = p.read_text(errors="replace").splitlines()
+        self.read_since_edit.add(str(p))
+        total = len(lines)
+        start = max(1, int(start))
+        end = min(total, int(end) if end else total, start + MAX_READ_LINES - 1)
+        out = "\n".join(f"{i}: {l}" for i, l in enumerate(lines[start - 1:end], start))
+        if end < total:
+            out += (f"\n[showing lines {start}-{end} of {total}. This is NOT the whole file. "
+                f"To find a function use search_files with 'def name'. To continue: start={end + 1}.]")
+        return truncate(out) or "(empty file)"
 
     def _grep(self, base, rx):
         hits = []
@@ -56,26 +99,82 @@ class Tools:
                 break
         return hits
 
+    def search_files(self, pattern: str, path: str = ".") -> str:
+            base = resolve_in_workspace(self.root, path)
+            try:
+                hits = self._grep(base, re.compile(pattern))
+            except re.error:
+                hits = []
+            if not hits:  # model probably meant a literal string
+                hits = self._grep(base, re.compile(re.escape(pattern)))
+            return truncate("\n".join(hits)) or f"no matches for {pattern!r} (tried regex and literal)"
+    
+
+    #navigation
+    def _find_defs(self, name, paths=None):
+        hits = []
+        for p in (paths or [self.root / f for f in self.source_files()]):
+            if p.suffix != ".py" or not p.is_file():
+                continue
+            src, tree = self._parse(p)
+            if tree is None:
+                continue
+            lines = src.splitlines()
+            for node in ast.walk(tree):
+                if isinstance(node, _DEFS) and node.name == name:
+                    hits.append((p, node, lines))
+        return hits
+
+    def _format_def(self, p, node, lines) -> str:
+        rel = p.relative_to(self.root)
+        hi = min(node.end_lineno, node.lineno + MAX_DEF_LINES - 1)
+        body = "\n".join(f"{i}: {lines[i - 1]}" for i in range(node.lineno, hi + 1))
+        self.read_since_edit.add(str(p.resolve()))        # the model has now seen this code
+        note = ""
+        if hi < node.end_lineno:
+            note = f"\n[showing {MAX_DEF_LINES} of {node.end_lineno - node.lineno + 1} lines; read_file start={hi + 1} for the rest]"
+        return f"{node.name} is defined in {rel} (lines {node.lineno}-{node.end_lineno}):\n{body}{note}"
+
+    def list_symbols(self, path: str = "", match: str = "") -> str:
+        if path:
+            p = resolve_in_workspace(self.root, path)
+            files = [q for q, _ in self._walk(p)] if p.is_dir() else [p]
+        else:
+            files = [self.root / f for f in self.source_files()]
+        rows = []
+        for p in files:
+            if p.suffix != ".py" or not p.is_file():
+                continue
+            src, tree = self._parse(p)
+            if tree is None:
+                continue
+            rel = str(p.relative_to(self.root))
+            for node in ast.walk(tree):
+                if not isinstance(node, _DEFS):
+                    continue
+                if match and match.lower() not in node.name.lower():
+                    continue
+                if isinstance(node, ast.ClassDef):
+                    sig = f"class {node.name}"
+                else:
+                    sig = f"def {node.name}({', '.join(a.arg for a in node.args.args)})"
+                rows.append((rel, node.lineno, sig))
+        rows.sort()
+        cap = 60
+        out = [f"{f}:{n}: {sig}" for f, n, sig in rows[:cap]]
+        if len(rows) > cap:
+            out.append(f"[{len(rows) - cap} more not shown; pass match='text' to filter by name]")
+        return "\n".join(out) or "(no definitions found)"
+
+    #Test-output helpers 
     def _locate_hint(self, output: str) -> str:
         short, long_ = [], []
         for name in dict.fromkeys(re.findall(r"assert\s+(\w+)\(", output)):
-            for f in self.source_files():
-                p = self.root / f
-                src = p.read_text()
-                lines = src.splitlines()
-                try:
-                    tree = ast.parse(src)
-                except SyntaxError:
-                    continue
-                for node in ast.walk(tree):
-                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-                        if len(lines) <= INLINE_MIN_LINES:
-                            short.append(f"{name} is defined in {f}")
-                        else:
-                            hi = min(node.end_lineno, node.lineno + INLINE_MAX_LINES - 1)
-                            body = "\n".join(f"{i}: {lines[i - 1]}" for i in range(node.lineno, hi + 1))
-                            long_.append(f"{name} is defined in {f} (lines {node.lineno}-{node.end_lineno}):\n{body}")
-                            self.read_since_edit.add(str(p.resolve()))   # the model has seen this code
+            for p, node, lines in self._find_defs(name):
+                if len(lines) <= INLINE_MIN_LINES:
+                    short.append(f"{name} is defined in {p.relative_to(self.root)}")
+                else:
+                    long_.append(self._format_def(p, node, lines))
         out = ""
         if short:
             out += "\nWhere to look: " + "; ".join(short) + "."
@@ -83,6 +182,24 @@ class Tools:
             out += "\nWhere to look:\n" + "\n".join(long_)
         return out
 
+    def _read_trace(self, path) -> str:
+        try:
+            lines = Path(path).read_text().splitlines()
+        except OSError:
+            return ""
+        out = []
+        for line in lines[:2]:                       # at most two failing tests
+            d = json.loads(line)
+            out.append(f"Execution trace of failing test {d['test']} "
+                       "(project functions that ran, with real values):")
+            for e in d["events"][:30]:
+                out.append(f"{'  ' * e['depth']}{e['name']}({e['args']}) -> {e['ret']}   "
+                           f"[{e['file']}:{e['line']}]")
+            if d["truncated"] or len(d["events"]) > 30:
+                out.append("  ...[trace truncated]")
+        return ("\n" + "\n".join(out)) if out else ""
+
+    #edit helpers
     def _fuzzy_old(self, text: str, old: str) -> str | None:
         """Find the unique span of whole lines in `text` whose code (ignoring trailing
         comments/whitespace) equals the lines in `old`. Returns the exact original span."""
@@ -150,6 +267,30 @@ class Tools:
                     "The file was NOT changed. Write 'new' as several lines, one statement per "
                     "line, each with its own indentation. For example:\n"
                     "    if cond:\n        return a\n    else:\n        return b")
+
+    def _mismatch_error(self, path, text, old, count) -> str:
+        """Small files: show the whole file. Big files: show only the neighborhood of the
+        closest match, so one failed edit cannot burn thousands of tokens of context."""
+        lines = text.splitlines()
+        if len(lines) <= SMALL_FILE_LINES:
+            return (f"ERROR: 'old' matched {count} times; it must match exactly once. "
+                    "'old' and 'new' should be whole lines including leading indentation.\n"
+                    f"Current content of {path}. Copy 'old' exactly from here:\n{truncate(text)}")
+        first = next((l.strip() for l in old.splitlines() if l.strip()), "")
+        stripped = [l.strip() for l in lines]
+        if count > 1:
+            where = [i + 1 for i, l in enumerate(stripped) if first and first in l][:6]
+            return (f"ERROR: 'old' matched {count} times in {path} (near lines {where}); it must "
+                    "match exactly once. Include neighboring lines so the match is unique.")
+        close = difflib.get_close_matches(first, stripped, n=1, cutoff=0.6) if first else []
+        if close:
+            i = stripped.index(close[0])
+            lo, hi = max(0, i - 3), min(len(lines), i + 4 + old.count("\n"))
+            return (f"ERROR: 'old' matched 0 times in {path}. The closest code is at lines "
+                    f"{lo + 1}-{hi}; copy 'old' exactly from here:\n" + "\n".join(lines[lo:hi]))
+        return (f"ERROR: 'old' matched 0 times in {path}, and nothing similar was found. Do not "
+                "guess: use search_files (for example 'def name') and read_file with start/end "
+                "to see the real code first.")
     
     def _changed_region(self, before: str, after: str, context: int = 3):
         a, b = before.splitlines(), after.splitlines()
@@ -164,50 +305,13 @@ class Tools:
         body = "\n".join(f"{i}: {l}" for i, l in enumerate(b[lo:hi], lo + 1))
         return lo + 1, hi, body
 
-    def source_files(self) -> list[str]:
-        return [str(rel) for p, rel in self._walk()
-                if p.suffix == ".py" and not is_protected(self.root, p)]
-
-    def list_files(self, path: str = ".") -> str:
-        base = resolve_in_workspace(self.root, path)
-        out = []
-        for _, rel in self._walk(base):
-            out.append(str(rel))
-            if len(out) >= 200:
-                out.append("...[more files not shown]")
-                break
-        return "\n".join(out) or "(empty)"
-
-    def read_file(self, path: str, start: int = 1, end: int | None = None) -> str:
-        p = resolve_in_workspace(self.root, path)
-        lines = p.read_text(errors="replace").splitlines()
-        self.read_since_edit.add(str(p))
-        total = len(lines)
-        start = max(1, int(start))
-        end = min(total, int(end) if end else total, start + MAX_READ_LINES - 1)
-        out = "\n".join(f"{i}: {l}" for i, l in enumerate(lines[start - 1:end], start))
-        if end < total:
-            out += (f"\n[showing lines {start}-{end} of {total}. This is NOT the whole file. "
-                f"To find a function use search_files with 'def name'. To continue: start={end + 1}.]")
-        return truncate(out) or "(empty file)"
-
-    def search_files(self, pattern: str, path: str = ".") -> str:
-        base = resolve_in_workspace(self.root, path)
-        try:
-            hits = self._grep(base, re.compile(pattern))
-        except re.error:
-            hits = []
-        if not hits:  # model probably meant a literal string
-            hits = self._grep(base, re.compile(re.escape(pattern)))
-        return truncate("\n".join(hits)) or f"no matches for {pattern!r} (tried regex and literal)"
-
     # mutating tools (gated by the human)
     def edit_file(self, path, old, new):
         p = resolve_in_workspace(self.root, path)
         if is_protected(self.root, p):
             return self._protected_error()
-        #if str(p) not in self.read_since_edit:
-        #    return "ERROR: read_file this file first, then retry the edit."
+        if str(p) not in self.read_since_edit:
+            return "ERROR: read_file this file first, then retry the edit."
 
         text = p.read_text()
         old, new = self._resolve_old(text, old, new)
@@ -215,9 +319,7 @@ class Tools:
             return "ERROR: 'old' and 'new' are identical. This edit changes nothing."
         count = text.count(old)
         if count != 1:
-            return (f"ERROR: 'old' matched {count} times; it must match exactly once. "
-                    "'old' and 'new' should be whole lines including leading indentation.\n"
-                    f"Current content of {path}. Copy 'old' exactly from here:\n{truncate(text)}")
+            return self._mismatch_error(path, text, old, count)
 
         updated, err = self._splice(p, text, old, new)
         if err:
@@ -229,7 +331,7 @@ class Tools:
         if not ask_approval(f"Apply this edit to {path}?"):
             return "REJECTED by user. Do not retry the same edit; ask what they want."
         p.write_text(updated)
-        if len(updated.splitlines()) <= 40:            # small file: keep the current message exactly
+        if len(updated.splitlines()) <= SMALL_FILE_LINES:
             numbered = "\n".join(f"{i}: {l}" for i, l in enumerate(updated.splitlines(), 1))
             return (f"Edited {path}. The file now reads exactly as follows, so do not read it again:\n"
                     f"{truncate(numbered)}\nNow call run_tests.")
@@ -260,15 +362,30 @@ class Tools:
             argv[0] = sys.executable
         if not ask_approval(f"Run: {command}?"):
             return "REJECTED by user."
+
+        env, trace_file = None, None
+        if self.trace and "pytest" in argv:
+            fd, trace_file = tempfile.mkstemp(suffix=".jsonl")
+            os.close(fd)
+            env = {**os.environ,
+                   "PYTHONPATH": PLUGIN_DIR + os.pathsep + os.environ.get("PYTHONPATH", ""),
+                   "AGENT_TRACE_ROOT": str(self.root), "AGENT_TRACE_OUT": trace_file}
+            argv += ["-p", "_agent_trace_plugin"]
         try:
-            r = subprocess.run(argv, cwd=self.root, capture_output=True,
+            r = subprocess.run(argv, cwd=self.root, env=env, capture_output=True,
                                text=True, timeout=120)
         except subprocess.TimeoutExpired:
             return "ERROR: timed out after 120s."
+        finally:
+            pass
         out = truncate(f"exit code {r.returncode}\n{r.stdout}\n{r.stderr}")
-
         if r.returncode != 0:
-            out += self._locate_hint(r.stdout)
+            if self.hint:
+                out += self._locate_hint(r.stdout)
+            if trace_file:
+                out += self._read_trace(trace_file)
+        if trace_file:
+            Path(trace_file).unlink(missing_ok=True)
         return out
 
     # dispatch 
@@ -297,13 +414,21 @@ SCHEMAS = [
           {"path": S, "start": {"type": "integer"}, "end": {"type": "integer"}}, ["path"]),
     _tool("search_files", "Regex search across project files.",
           {"pattern": S, "path": S}, ["pattern"]),
-    _tool("edit_file", "Replace one exact snippet in a file. 'old' and 'new' must be whole lines including leading "
-      "indentation. 'old' must appear exactly once. User approves.",
+    _tool("edit_file", "Replace one exact snippet in a file. 'old' and 'new' must be whole lines "
+          "including leading indentation. 'old' must appear exactly once. User approves.",
           {"path": S, "old": S, "new": S}, ["path", "old", "new"]),
     _tool("create_file", "Create a new file. User approves.",
           {"path": S, "content": S}, ["path", "content"]),
     _tool("run_tests", "Run the test suite (pytest/unittest/npm test only). User approves.",
           {"command": S}),
+    _tool("list_symbols", "List function and class definitions (name and line number) in a file or "
+          "the whole project. Use match to filter by name.", {"path": S, "match": S}),
+    _tool("get_function", "Show the source of one function or class by name, with line numbers.",
+          {"name": S, "path": S}, ["name"]),
+    _tool("find_references", "Find every place a function, class or variable name is used.",
+          {"name": S}, ["name"]),
 ]
 
 TOOL_NAMES = {s["function"]["name"] for s in SCHEMAS}
+NAV_TOOLS = {"list_symbols", "get_function", "find_references"}
+BASE_TOOLS = TOOL_NAMES - NAV_TOOLS

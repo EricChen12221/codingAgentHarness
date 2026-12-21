@@ -104,7 +104,7 @@ def main():
     print(f"model={a.model}  runs/fixture={a.runs}\n")
     for fx in fixtures:
         results = [run_one(fx, a.model) for _ in range(a.runs)]
-        ok_runs = [r["passed"] for r in results]
+        ok_runs = [r for r in results if r["passed"]]
         passes = len(ok_runs)
         avg_diff = sum(r["diff_size"] for r in ok_runs) / len(ok_runs) if ok_runs else 0
         avg_steps = sum(r["steps"] for r in results) / a.runs
