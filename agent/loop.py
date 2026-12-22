@@ -73,11 +73,12 @@ class Agent:
         self.steps = 0
         self.model_calls = 0
         self.max_prompt_tokens = 0
+        self.overflows = 0
         self.nudges = 0
         self.text_calls = 0
         self.thoughts = 0
 
-    # ---------- helpers ----------
+    #helpers
     def view(self):
         """History as the model sees it: stale tool results replaced by a placeholder."""
         out = []

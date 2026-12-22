@@ -10,6 +10,7 @@ names the files and lines. A wrong-value assertion has no such trail, so this su
 import json
 import os
 import sys
+import reprlib
 from pathlib import Path
 
 import pytest
@@ -20,10 +21,17 @@ MAX_EVENTS = 150
 MAX_REPR = 70
 SKIP_PARTS = {".venv", "venv", "site-packages", "__pycache__", ".git"}
 
+_R = reprlib.Repr()
+_R.maxlevel = 3
+_R.maxlist = _R.maxtuple = _R.maxset = _R.maxdeque = _R.maxarray = 8
+_R.maxdict = 5
+_R.maxstring = 40
+_R.maxother = 40
+_R.maxlong = 20
 
 def _repr(v):
     try:
-        s = repr(v)
+        s = _R.repr(v)
     except Exception:
         s = "<unrepresentable>"
     return s if len(s) <= MAX_REPR else s[: MAX_REPR - 3] + "..."
@@ -96,7 +104,7 @@ def pytest_runtest_makereport(item, call):
     outcome = yield
     rep = outcome.get_result()
     if (OUT and rep.when == "call" and rep.failed and call.excinfo is not None
-            and call.excinfo.errisinstance(AssertionError)):
+            and isinstance(call.excinfo.value, AssertionError)):
         rec = _recorders.get(item.nodeid)
         if rec and rec.events:
             with open(OUT, "a") as f:

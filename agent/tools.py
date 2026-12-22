@@ -15,7 +15,7 @@ from .safety import (SKIP_DIRS, ask_approval, command_allowed,
                      resolve_in_workspace, is_protected, truncate)
 
 
-PLUGIN_DIR = str(Path(__file__).resolve().parent)
+PLUGIN_DIR = str(Path(__file__).resolve().parent / "plugins")
 INLINE_MIN_LINES = 40      # files larger than this get the function's source in the test hint
 SMALL_FILE_LINES = 40      # edit errors dump the whole file only up to this size
 MAX_DEF_LINES = 40         # longest function body shown at once
@@ -371,13 +371,15 @@ class Tools:
                    "PYTHONPATH": PLUGIN_DIR + os.pathsep + os.environ.get("PYTHONPATH", ""),
                    "AGENT_TRACE_ROOT": str(self.root), "AGENT_TRACE_OUT": trace_file}
             argv += ["-p", "_agent_trace_plugin"]
+        
         try:
             r = subprocess.run(argv, cwd=self.root, env=env, capture_output=True,
                                text=True, timeout=120)
         except subprocess.TimeoutExpired:
+            if trace_file:
+                Path(trace_file).unlink(missing_ok=True)
             return "ERROR: timed out after 120s."
-        finally:
-            pass
+        
         out = truncate(f"exit code {r.returncode}\n{r.stdout}\n{r.stderr}")
         if r.returncode != 0:
             if self.hint:
