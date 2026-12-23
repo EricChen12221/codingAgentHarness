@@ -127,8 +127,7 @@ def main():
             sys.exit(f"No fixture named {a.only!r}. Available: "
                      f"{', '.join(p.name for p in sorted(FIXTURES.iterdir()) if p.is_dir())}")
 
-    total_pass = total_runs = 0
-    flags = [f for f, on in (("nav", a.nav), ("trace", a.trace), ("no-hint", a.no_hint)) if on]
+    flags = [f for f, on in (("nav", a.nav), ("trace", a.trace), ("no-hint", a.no_hint), ("escape", a.escape)) if on]
     print(f"model={a.model}  runs/fixture={a.runs}  flags={','.join(flags) or 'none'}\n")
     
     total_pass = total_runs = 0
