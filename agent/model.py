@@ -4,6 +4,9 @@ import urllib.request
 import urllib.error
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
+NUM_CTX = 8192
+NUM_PREDICT = 1024
+TEMPERATURE = 0.2
 last_prompt_tokens = 0
 
 

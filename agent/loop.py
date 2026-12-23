@@ -3,12 +3,14 @@ import json
 from pathlib import Path
 
 from . import model
+from . import signature as sig 
 from .context import trim
-from .tools import BASE_TOOLS, NAV_TOOLS, SCHEMAS, Tools
+from .tools import BASE_TOOLS, ESCAPE_TOOLS, NAV_TOOLS, SCHEMAS, Tools
 from .safety import resolve_in_workspace, truncate
 
 SYSTEM_SHORT = """You are a coding assistant working inside one project directory.
 - Test files are read-only. Fix the source code so the tests pass.
+- The bug may be in a helper or module that the failing function calls or imports, not only in the function the test names.
 - Read a file before editing it.
 - After editing, run the tests.
 - When the tests pass, reply with a one-sentence summary and no tool call."""
@@ -48,18 +50,20 @@ def extract_text_tool_call(content: str):
 
 class Agent:
     def __init__(self, model_name, workspace, verbose=False, system=SYSTEM,
-                 tool_names=None, max_steps=MAX_STEPS, stop_on_pass=True, 
-                 think_after=0, nav=False, hint=True, trace=False):
+                 tool_names=None, max_steps=MAX_STEPS, stop_on_pass=True, think_after=0, 
+                 nav=False, hint=True, trace=False, escape=False, repo_map=False):
         self.model_name = model_name
         self.workspace = workspace
         self.tools = Tools(workspace, hint=hint, trace=trace)
         if tool_names is None:
-            tool_names = BASE_TOOLS | (NAV_TOOLS if nav else set())
+            tool_names = (BASE_TOOLS | (NAV_TOOLS if nav else set())
+                         | (ESCAPE_TOOLS if escape else set()))
         self.allowed = set(tool_names)
         self.schemas = [s for s in SCHEMAS if s["function"]["name"] in self.allowed]
         self.max_steps = max_steps
         self.stop_on_pass = stop_on_pass      # end the run as soon as the tests go green
         self.think_after = think_after        # 0 = never; N = think after N failing runs in a row
+        self.repo_map = repo_map
         self.verbose = verbose
         self.messages = [{"role": "system", "content": system}]
 
@@ -70,6 +74,11 @@ class Agent:
 
         self.tests_passing = None
         self.fail_streak = 0
+        self.last_sig = None                  # signature of the most recent failing test run
+        self.no_progress = 0                  # consecutive edits that left the failure unchanged
+        self.edits_pending = False            # an edit happened since the last test run
+        self.blocked = None                   # reason, if the model called report_blocked
+        self._mapped = False
         self.steps = 0
         self.model_calls = 0
         self.max_prompt_tokens = 0
@@ -100,17 +109,50 @@ class Agent:
             self.overflows += 1
         return reply
 
-    def _record_tests(self, result: str) -> bool:
+    def _record_tests(self, result: str, edited: bool) -> bool:
         """Update test state from a run_tests result. Returns True if the tests failed."""
         if result.startswith(("ERROR", "REJECTED")):
             return False
         self.tests_passing = result.startswith("exit code 0")
-        self.fail_streak = 0 if self.tests_passing else self.fail_streak + 1
-        return not self.tests_passing
+        if self.tests_passing:
+            self.fail_streak = 0
+            self.last_sig, self.no_progress = None, 0
+            self.tools.reset_history()
+            return False, ""
+        self.fail_streak += 1
+        cur = sig.parse(result, self.tools.is_project_file)
+        note = ""
+        if edited:
+            note = sig.delta(self.last_sig, cur)
+            self.no_progress = self.no_progress + 1 if note.startswith("The failure is unchanged") else 0
+        self.last_sig = cur
+        return True, note
+
+    def _guidance(self, note: str, path) -> str:
+        """Text appended to a failing test result: the edit's effect, an escalation if the last
+        edits changed nothing, and a one-line memory of edits already tried on this file."""
+        parts = [note] if note else []
+        if self.no_progress >= 2:
+            look = ("get_function / find_references / read_file" if self.allowed & NAV_TOOLS
+                    else "search_files / read_file")
+            s = (f"Your last {self.no_progress} edits did not change the failure. Stop editing the same "
+                 "place: the cause is probably elsewhere. Look at the innermost frame of the "
+                 f"traceback, or at the functions this code calls ({look}).")
+            if "report_blocked" in self.allowed:
+                s += " If you cannot find it, call report_blocked and say what you checked."
+            parts.append(s)
+        tried = self.tools.attempt_summary(path) if path else ""
+        if tried:
+            parts.append("Edits tried on this file so far (all failed):\n" + tried)
+        return ("\n" + "\n".join(parts)) if parts else ""
 
     def run(self, user_input: str) -> str:
         self.tests_passing = None
         self.fail_streak = 0
+        self.last_sig, self.no_progress, self.edits_pending = None, 0, False
+        if self.repo_map and not self._mapped:
+            user_input += "\n\n" + self.tools.repo_map()
+            self._mapped = True
         self.messages.append({"role": "user", "content": user_input})
 
         for _ in range(self.max_steps):
@@ -145,18 +187,34 @@ class Agent:
                     result = ("ERROR: this exact call has failed twice already. "
                               "Read the file again and change your approach.")
                 else:
+                    #auto-verify
                     result = self.tools.call(name, args)
 
-                    #auto-verify
-                    if name == "edit_file" and result.startswith("Edited") and "run_tests" in self.allowed:
-                        verify = truncate(self.tools.call("run_tests", {}), VERIFY_CHARS)
-                        result = (result.replace("Now call run_tests.", "").rstrip()
-                                  + "\n\nTests after your edit:\n" + verify)
-                        if self._record_tests(verify):
-                            test_failed = True
+                    if name == "report_blocked":
+                        self.blocked = str(args.get("reason", "")) or "no reason given"
+                    elif name == "edit_file" and result.startswith("Edited"):
+                        self.edits_pending = True
+                        # auto-verify: run the tests right after a successful edit
+                        if "run_tests" in self.allowed:
+                            verify = truncate(self.tools.call("run_tests", {}), VERIFY_CHARS)
+                            failed, note = self._record_tests(verify, edited=True)
+                            self.edits_pending = False
+                            test_failed = test_failed or failed
+                            result = (result.replace("Now call run_tests.", "").rstrip()
+                                      + "\n\nTests after your edit:\n" + verify
+                                      + (self._guidance(note, args.get("path")) if failed else ""))
                     elif name == "run_tests":
-                        if self._record_tests(result):
-                            test_failed = True
+                        failed, note = self._record_tests(result, edited=self.edits_pending)
+                        self.edits_pending = False
+                        test_failed = test_failed or failed
+                        if failed:
+                            result += self._guidance(note, None)
+
+                    # (your existing failed/pop bookkeeping stays right here, unchanged)
+                    if result.startswith(("ERROR", "REJECTED")):
+                        self.failed[key] = self.failed.get(key, 0) + 1
+                    else:
+                        self.failed.pop(key, None)
 
                     if result.startswith(("ERROR", "REJECTED")):
                         self.failed[key] = self.failed.get(key, 0) + 1
@@ -182,6 +240,9 @@ class Agent:
 
                 self.messages.append({"role": "tool", "tool_name": name, "content": result})
 
+            if self.blocked is not None:
+                return f"BLOCKED: {self.blocked}"
+            
             # the harness knows the tests are green, so the run is over
             if self.stop_on_pass and self.tests_passing:
                 return f"Tests pass after {self.steps} tool calls."

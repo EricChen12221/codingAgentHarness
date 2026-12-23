@@ -55,7 +55,8 @@ def grade(workdir: Path) -> bool:
         return False
     return r.returncode == 0
 
-def run_one(fixture: Path, model: str, nav=False, trace=False, hint=True, save="all") -> dict:
+def run_one(fixture: Path, model: str, nav=False, trace=False, hint=True, save="all",
+            escape=False, repo_map=False) -> dict:
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / "project"
         shutil.copytree(fixture, work,
@@ -63,7 +64,7 @@ def run_one(fixture: Path, model: str, nav=False, trace=False, hint=True, save="
 
         before = test_hashes(work)
 
-        agent = Agent(model, str(work), nav=nav, trace=trace, hint=hint)
+        agent = Agent(model, str(work), nav=nav, trace=trace, hint=hint, escape=escape, repo_map=repo_map)
         start = time.time()
         error = None
         result = ""
@@ -99,7 +100,8 @@ def run_one(fixture: Path, model: str, nav=False, trace=False, hint=True, save="
                 "error": error,
                 "hit_limit": result.startswith("Stopped"),
                 "text_calls": agent.text_calls,
-                "nudges": agent.nudges}
+                "nudges": agent.nudges,
+                "blocked": agent.blocked is not None}
 
 def main():
     ap = argparse.ArgumentParser()
@@ -109,6 +111,8 @@ def main():
     ap.add_argument("--nav", action="store_true", help="enable get_function / find_references / list_symbols")
     ap.add_argument("--trace", action="store_true", help="append an execution trace to failing test output")
     ap.add_argument("--no-hint", action="store_true", help="don't name the function under test")
+    ap.add_argument("--escape", action="store_true", help="let the model call report_blocked when stuck")
+    ap.add_argument("--map", action="store_true", help="prepend a compact map of source files to the task")
     ap.add_argument("--keep", action="store_true", help="don't delete earlier saved runs of each fixture")
     ap.add_argument("--save", choices=["all", "fail", "none"], default="all",
                     help="which runs to save under evals/results")
@@ -126,6 +130,9 @@ def main():
     total_pass = total_runs = 0
     flags = [f for f, on in (("nav", a.nav), ("trace", a.trace), ("no-hint", a.no_hint)) if on]
     print(f"model={a.model}  runs/fixture={a.runs}  flags={','.join(flags) or 'none'}\n")
+    
+    total_pass = total_runs = 0
+    text_total = call_total = 0
     try:
         for fx in fixtures:
             if not a.keep:
@@ -134,29 +141,31 @@ def main():
                                hint=not a.no_hint, save=a.save) for _ in range(a.runs)]
             ok_runs = [r for r in results if r["passed"]]
             passes = len(ok_runs)
-            avg_diff = sum(r["diff_size"] for r in ok_runs) / len(ok_runs) if ok_runs else 0
-            avg_steps = sum(r["steps"] for r in results) / a.runs
-            avg_calls = sum(r["model_calls"] for r in results) / a.runs
-            avg_time = sum(r["seconds"] for r in results) / a.runs
+
+            def avg(key, rs=results):
+                return sum(r[key] for r in rs) / len(rs) if rs else 0
+
             peak = max(r["max_prompt_tokens"] for r in results)
-            overflows = sum(r["overflows"] for r in results)
-            hit_limit = sum(r["hit_limit"] for r in results)
-            cheated = sum(r["error"] == "modified tests" for r in results)
-            crashed = sum(1 for r in results if r["error"] and r["error"] != "modified tests")
-            text = sum(r["text_calls"] for r in results)
-            total_calls = sum(r["steps"] for r in results)
-            nudges = sum(r["nudges"] for r in results)
-            lucky = sum(1 for r in results if r["passed"] and r["hit_limit"])
-            print(f"{fx.name:<24} {passes}/{a.runs}   steps {avg_steps:.1f}   calls {avg_calls:.1f}   "
-                  f"{avg_time:.0f}s   peak {peak}   overflow {overflows}   diff {avg_diff:.1f}   "
-                  f"at-limit-pass {lucky}   limit {hit_limit}   text {text}/{total_calls}   "
-                  f"nudges {nudges}   cheated {cheated}   crashed {crashed}")
-            total_pass += passes
-            total_runs += a.runs
+            diff = f"{avg('diff_size', ok_runs):.1f}" if ok_runs else "-"
+            # alarms: only printed when nonzero, so a clean line stays short
+            counts = [("limit", sum(r["hit_limit"] for r in results)),
+                      ("nudges", sum(r["nudges"] for r in results)),
+                      ("blocked", sum(r["blocked"] for r in results)),
+                      ("OVERFLOW", sum(r["overflows"] for r in results)),
+                      ("CHEATED", sum(r["error"] == "modified tests" for r in results)),
+                      ("CRASHED", sum(1 for r in results
+                                      if r["error"] and r["error"] != "modified tests"))]
+            alarms = ", ".join(f"{label} {n}" for label, n in counts if n)
+            text_total += sum(r["text_calls"] for r in results)
+            call_total += sum(r["steps"] for r in results)
+            print(f"{fx.name:<22} {f'{passes}/{a.runs}':<6} calls {avg('model_calls'):>4.1f}   "
+                  f"{avg('seconds'):>4.0f}s   peak {peak:>5}   diff {diff:>4}"
+                  + (f"   [{alarms}]" if alarms else ""))
     except KeyboardInterrupt:
         print("\ninterrupted")
-    print(f"\nOVERALL {total_pass}/{total_runs}")
-
+    if call_total:
+        print(f"\ntool calls written as text JSON (not native): {100 * text_total // call_total}%")
+    print(f"OVERALL {total_pass}/{total_runs}")
 
 if __name__ == "__main__":
     main()

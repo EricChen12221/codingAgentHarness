@@ -7,12 +7,15 @@ import subprocess
 import sys
 import json
 import tempfile
+import hashlib
 from pathlib import Path
 
 import os
 
 from .safety import (SKIP_DIRS, ask_approval, command_allowed,
                      resolve_in_workspace, is_protected, truncate)
+from . import signature as sig
+
 
 
 PLUGIN_DIR = str(Path(__file__).resolve().parent / "plugins")
@@ -24,6 +27,13 @@ MAX_READ_LINES = 120
 _LINENO = re.compile(r"^\d+: ")
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
+def _digest(text: str) -> str:
+    return hashlib.md5(text.encode()).hexdigest()
+
+
+def _snip(text: str, n: int = 70) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= n else flat[: n - 3] + "..."
 
 def _strip_line_numbers(s: str) -> str:
     """Undo the 'N: ' prefixes that read_file adds, if every non-empty line has one."""
@@ -39,6 +49,14 @@ class Tools:
         self.hint = hint
         self.trace = trace
         self.read_since_edit = set()
+
+        # Oscillation guard. A "state" is the set of files whose content differs from how it was
+        # when first touched, so undoing an edit in ONE file is only blocked when nothing else
+        # changed in the meantime (undoing a bad edit after fixing the real bug elsewhere is fine).
+        self.orig = {}        # path -> digest when first touched
+        self.cur = {}         # path -> digest now
+        self.states = [()]    # workspace states seen since the tests last passed
+        self.attempts = {}    # path -> [(old, new)] edits applied since the tests last passed
 
 
     # file walking
@@ -135,6 +153,16 @@ class Tools:
             note = f"\n[showing {MAX_DEF_LINES} of {node.end_lineno - node.lineno + 1} lines; read_file start={hi + 1} for the rest]"
         return f"{node.name} is defined in {rel} (lines {node.lineno}-{node.end_lineno}):\n{body}{note}"
 
+    def get_function(self, name: str, path: str = "") -> str:
+        paths = [resolve_in_workspace(self.root, path)] if path else None
+        hits = self._find_defs(name, paths)
+        if not hits:
+            return f"ERROR: no function or class named {name!r} found. Try search_files or list_symbols."
+        out = [self._format_def(p, node, lines) for p, node, lines in hits[:3]]
+        if len(hits) > 3:
+            out.append(f"[{len(hits) - 3} more matches not shown; pass path to pick a file]")
+        return "\n\n".join(out)
+
     def list_symbols(self, path: str = "", match: str = "") -> str:
         if path:
             p = resolve_in_workspace(self.root, path)
@@ -165,6 +193,34 @@ class Tools:
         if len(rows) > cap:
             out.append(f"[{len(rows) - cap} more not shown; pass match='text' to filter by name]")
         return "\n".join(out) or "(no definitions found)"
+
+    def find_references(self, name: str) -> str:
+        hits = []
+        for p, rel in self._walk():
+            if p.suffix != ".py":
+                continue
+            src, tree = self._parse(p)
+            if tree is None:
+                continue
+            lines = src.splitlines()
+            seen = set()
+            for node in ast.walk(tree):
+                ln = None
+                if isinstance(node, ast.Name) and node.id == name:
+                    ln = node.lineno
+                elif isinstance(node, ast.Attribute) and node.attr == name:
+                    ln = node.lineno
+                elif isinstance(node, (ast.Import, ast.ImportFrom)) and any(
+                        a.name == name or a.asname == name for a in node.names):
+                    ln = node.lineno
+                if ln and ln not in seen:
+                    seen.add(ln)
+                    hits.append((str(rel), ln, lines[ln - 1].strip()))
+        hits.sort()
+        out = [f"{f}:{n}: {t}" for f, n, t in hits[:30]]
+        if len(hits) > 30:
+            out.append(f"[{len(hits) - 30} more not shown]")
+        return "\n".join(out) or f"no references to {name!r} found"
 
     #Test-output helpers 
     def _locate_hint(self, output: str) -> str:
@@ -198,6 +254,114 @@ class Tools:
             if d["truncated"] or len(d["events"]) > 30:
                 out.append("  ...[trace truncated]")
         return ("\n" + "\n".join(out)) if out else ""
+
+    def is_project_file(self, rel: str) -> bool:
+        """True for a source file inside the workspace that the model may edit."""
+        try:
+            p = resolve_in_workspace(self.root, rel)
+        except Exception:
+            return False
+        return p.is_file() and p.suffix == ".py" and not is_protected(self.root, p)
+
+    def reset_history(self):
+        """Called when the tests go green: earlier attempts no longer matter."""
+        self.orig.clear()
+        self.cur.clear()
+        self.states = [()]
+        self.attempts.clear()
+
+    def attempt_summary(self, path: str) -> str:
+        """One line per edit already tried on this file (only once there are two or more)."""
+        try:
+            key = str(resolve_in_workspace(self.root, path))
+        except Exception:
+            return ""
+        tries = self.attempts.get(key, [])
+        if len(tries) < 2:
+            return ""
+        shown = tries[-3:]
+        first = len(tries) - len(shown) + 1
+        return "\n".join(f"{i}. `{o}` -> `{n}`" for i, (o, n) in enumerate(shown, first))
+
+    def repo_map(self, max_chars: int = 1500) -> str:
+        """Source files with their top-level definitions, most-used names first (a helper that
+        other files import matters more than the 80th unused one)."""
+        refs = {}
+        for p, _rel in self._walk():
+            if p.suffix != ".py":
+                continue
+            _src, tree = self._parse(p)
+            if tree is None:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name):
+                    refs[node.id] = refs.get(node.id, 0) + 1
+                elif isinstance(node, ast.Attribute):
+                    refs[node.attr] = refs.get(node.attr, 0) + 1
+                elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                    for a in node.names:
+                        refs[a.asname or a.name] = refs.get(a.asname or a.name, 0) + 1
+        rows = []
+        for f in self.source_files():
+            src, tree = self._parse(self.root / f)
+            if tree is None:
+                continue
+            names = [n.name for n in tree.body if isinstance(n, _DEFS)]
+            ranked = sorted(range(len(names)), key=lambda i: (-refs.get(names[i], 0), i))
+            shown = [names[i] for i in ranked[:12]]
+            extra = f", +{len(names) - 12} more (list_symbols shows all)" if len(names) > 12 else ""
+            rows.append(f"{f} ({len(src.splitlines())} lines): {', '.join(shown)}{extra}")
+        text = ("Project map (source files and their top-level definitions, most-used first):\n"
+                + "\n".join(rows))
+        return text if len(text) <= max_chars else text[:max_chars] + "\n...[map truncated]"
+
+    def report_blocked(self, reason: str = "") -> str:
+        return "Recorded."
+
+    def _frame_hint(self, output: str) -> str:
+        """Point at the innermost project frame of the traceback, with the code around it."""
+        frame = sig.parse(output, self.is_project_file)["frame"]
+        if not frame:
+            return ""
+        f, n, fn = frame
+        p = resolve_in_workspace(self.root, f)
+        src, tree = self._parse(p)
+        if tree is None:
+            return ""
+        lines = src.splitlines()
+        if len(lines) <= INLINE_MIN_LINES:
+            return ""                                  # small file: the traceback already shows it
+        best = None
+        for node in ast.walk(tree):
+            if isinstance(node, _DEFS) and node.lineno <= n <= node.end_lineno:
+                if best is None or node.end_lineno - node.lineno < best.end_lineno - best.lineno:
+                    best = node
+        if best:
+            lo, hi = best.lineno, min(best.end_lineno, best.lineno + MAX_DEF_LINES - 1)
+        else:
+            lo, hi = max(1, n - 5), min(len(lines), n + 5)
+        body = "\n".join(f"{i}: {lines[i - 1]}" + ("  # <-- failed here" if i == n else "")
+                         for i in range(lo, hi + 1))
+        self.read_since_edit.add(str(p.resolve()))     # the model has now seen this code
+        return (f"\nThe failure was raised inside {f}, line {n}, in {fn}(). The bug is either here "
+                f"or in whatever feeds values into this code:\n{body}")
+
+    def _change_summary(self, before: str, after: str, max_lines: int = 8) -> str:
+        d = [l for l in difflib.unified_diff(before.splitlines(), after.splitlines(), lineterm="", n=0)
+             if not l.startswith(("+++", "---", "@@"))]
+        return "\n".join(l[:100] for l in d[:max_lines])
+
+    @staticmethod
+    def _wdigest(orig: dict, cur: dict) -> tuple:
+        return tuple(sorted((k, h) for k, h in cur.items() if h != orig[k]))
+
+    def _revert_error(self, path: str) -> str:
+        tried = self.attempt_summary(path)
+        return (f"ERROR: this edit would put the project back into a state it already had in this "
+                "run, and the tests did not pass there. Switching back and forth does not help."
+                + (f"\nEdits already tried:\n{tried}" if tried else "")
+                + "\nLook somewhere else: the innermost frame of the traceback, the functions "
+                  "this code calls, or the inputs the test uses.")
 
     #edit helpers
     def _fuzzy_old(self, text: str, old: str) -> str | None:
@@ -325,18 +489,30 @@ class Tools:
         if err:
             return err
 
+        key = str(p)
+        self.orig.setdefault(key, _digest(text))
+        self.cur.setdefault(key, self.orig[key])
+        candidate = {**self.cur, key: _digest(updated)}
+        wd = self._wdigest(self.orig, candidate)
+        if wd in self.states:
+            return self._revert_error(path)
+
         diff = "".join(difflib.unified_diff(text.splitlines(True), updated.splitlines(True),
                                             f"a/{path}", f"b/{path}"))
         print("\n" + diff)
         if not ask_approval(f"Apply this edit to {path}?"):
             return "REJECTED by user. Do not retry the same edit; ask what they want."
         p.write_text(updated)
+        self.cur = candidate
+        self.states.append(wd)
+        self.attempts.setdefault(key, []).append((_snip(old), _snip(new)))
+        change = self._change_summary(text, updated)
         if len(updated.splitlines()) <= SMALL_FILE_LINES:
             numbered = "\n".join(f"{i}: {l}" for i, l in enumerate(updated.splitlines(), 1))
             return (f"Edited {path}. The file now reads exactly as follows, so do not read it again:\n"
                     f"{truncate(numbered)}\nNow call run_tests.")
         lo, hi, body = self._changed_region(text, updated)
-        return (f"Edited {path}. Lines {lo}-{hi} now read:\n{body}\n"
+        return (f"Edited {path}. Change:\n{change}\nLines {lo}-{hi} now read:\n{body}\n"
                 "The rest of the file is unchanged. Now call run_tests.")
 
     def create_file(self, path: str, content: str) -> str:
@@ -383,7 +559,7 @@ class Tools:
         out = truncate(f"exit code {r.returncode}\n{r.stdout}\n{r.stderr}")
         if r.returncode != 0:
             if self.hint:
-                out += self._locate_hint(r.stdout)
+                out += self._frame_hint(r.stdout) or self._locate_hint(r.stdout)
             if trace_file:
                 out += self._read_trace(trace_file)
         if trace_file:
@@ -433,4 +609,5 @@ SCHEMAS = [
 
 TOOL_NAMES = {s["function"]["name"] for s in SCHEMAS}
 NAV_TOOLS = {"list_symbols", "get_function", "find_references"}
+ESCAPE_TOOLS = {"report_blocked"}
 BASE_TOOLS = TOOL_NAMES - NAV_TOOLS

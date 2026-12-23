@@ -168,6 +168,179 @@ model.chat = scripted([{"role": "assistant", "content": "I will plan."}] * 6)
 a.run("fix it")
 check("no tests run -> no nudges, model's text is returned", a.nudges == 0)
 
+# ------------------------------------------------------------------ review changes
+print("signature + guidance")
+from agent import signature as sig
+isp = lambda f: f in ("utils.py", "pipeline.py", "calc.py")
+A2 = "E   assert 2.0 == 4\ntest_calc.py:4: in test_average\nFAILED test_calc.py::test_average - assert 2.0 == 4\n1 failed in 0.01s"
+A3 = A2.replace("2.0", "3.0")
+TE = ("test_pipeline.py:5: in test_process\npipeline.py:6: in process\nutils.py:322: in normalize\n"
+      "E   TypeError: 'int' object is not iterable\nFAILED test_pipeline.py::test_process - TypeError: x\n1 failed in 0.01s")
+check("parse finds the innermost project frame", sig.parse(TE, isp)["frame"] == ("utils.py", 322, "normalize"))
+check("delta: same assertion, new value", "value it got changed: 2.0 -> 3.0 (expected 4)" in sig.delta(sig.parse(A2, isp), sig.parse(A3, isp)))
+check("delta: unchanged failure", sig.delta(sig.parse(A2, isp), sig.parse(A2, isp)).startswith("The failure is unchanged"))
+d = sig.delta(sig.parse(A2, isp), sig.parse(TE, isp))
+check("delta: wrong value became an exception -> says it may have broken something",
+      "AssertionError -> TypeError at utils.py:322 in normalize()" in d and "broke something" in d, d)
+two = A2.replace("1 failed", "2 failed"); one = A2
+check("delta: progress and regression by count",
+      sig.delta(sig.parse(two, isp), sig.parse(one, isp)).startswith("Progress")
+      and sig.delta(sig.parse(one, isp), sig.parse(two, isp)).startswith("Worse"))
+check("delta: first failure has nothing to compare", sig.delta(None, sig.parse(A2, isp)) == "")
+
+print("frame hint (real pytest output on 08)")
+w = tmpcopy("08_cross_file"); t = Tools(str(w))
+first = t.run_tests()
+check("assertion-only failure keeps the entry-point hint", "Where to look: process is defined in pipeline.py" in first
+      or "process is defined in pipeline.py" in first)
+t.read_file("pipeline.py")
+t.edit_file("pipeline.py", "return normalize(cleaned)", "return [normalize(v) for v in cleaned]")
+out = t.run_tests()
+check("exception: hint names the innermost project frame and shows its function",
+      "raised inside utils.py, line 322, in normalize()" in out and "# <-- failed here" in out, out[-500:])
+check("exception: entry-point hint is replaced, not stacked", "Where to look" not in out)
+check("frame hint marks the callee file as read (edit allowed)",
+      t.edit_file("utils.py", "/ (hi + lo)", "/ (hi - lo)").startswith("Edited"))
+w = tmpcopy("08_cross_file"); t = Tools(str(w), hint=False)
+t.read_file("pipeline.py"); t.edit_file("pipeline.py", "return normalize(cleaned)", "return [normalize(v) for v in cleaned]")
+check("hint=False disables the frame hint too", "raised inside" not in t.run_tests())
+
+print("oscillation guard")
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root / "calc.py").write_text("def f():\n    return 1\n")
+    (root / "test_calc.py").write_text("from calc import f\n\ndef test_f():\n    assert f() == 9\n")
+    t = Tools(str(root)); t.read_file("calc.py")
+    check("edit A->B applies", t.edit_file("calc.py", "return 1", "return 2").startswith("Edited"))
+    r = t.edit_file("calc.py", "return 2", "return 1")
+    check("edit B->A (back to the original) is blocked and the file is unchanged",
+          r.startswith("ERROR") and "already had" in r and "return 2" in (root / "calc.py").read_text(), r)
+    t.edit_file("calc.py", "return 2", "return 3")
+    t.edit_file("calc.py", "return 3", "return 4")
+    r = t.edit_file("calc.py", "return 4", "return 3")
+    check("blocked message lists what was already tried", "Edits already tried" in r and "`return 2` -> `return 3`" in r, r)
+    t.reset_history()
+    check("after reset_history (tests went green) the same edit is allowed",
+          t.edit_file("calc.py", "return 4", "return 3").startswith("Edited"))
+    check("edit result shows a compact change", "Change:\n-    return 3\n+    return 5" in t.edit_file("calc.py", "return 3", "return 5"))
+
+print("oscillation guard looks at the whole project, not one file")
+w = tmpcopy("08_cross_file"); a = Agent("fake", str(w))
+model.chat = scripted([call("run_tests"), call("read_file", path="pipeline.py"),
+    call("edit_file", path="pipeline.py", old="return normalize(cleaned)", new="return [normalize(v) for v in cleaned]"),
+    call("edit_file", path="utils.py", old="/ (hi + lo)", new="/ (hi - lo)"),
+    call("edit_file", path="pipeline.py", old="return [normalize(v) for v in cleaned]", new="return normalize(cleaned)")])
+out = a.run("fix it")
+check("08: fix utils, then undo the earlier bad pipeline edit -> allowed, tests pass",
+      out.startswith("Tests pass") and "return normalize(cleaned)" in (w / "pipeline.py").read_text(), out)
+w = tmpcopy("08_cross_file"); t = Tools(str(w)); t.read_file("pipeline.py")
+t.edit_file("pipeline.py", "return normalize(cleaned)", "return [normalize(v) for v in cleaned]")
+r = t.edit_file("pipeline.py", "return [normalize(v) for v in cleaned]", "return normalize(cleaned)")
+check("08: undoing that edit with nothing else changed is blocked", r.startswith("ERROR") and "already had" in r, r)
+
+print("loop: no-progress escalation, attempts memory, escape hatch, repo map")
+w = tmpcopy("06_big_file"); a = Agent("fake", str(w), escape=True)
+model.chat = scripted([call("run_tests"),
+    call("edit_file", path="calc.py", old="return sum(nums) * len(nums)", new="return sum(nums) * len(nums) + 0"),
+    call("edit_file", path="calc.py", old="return sum(nums) * len(nums) + 0", new="return sum(nums) * len(nums) + 0 + 0"),
+    call("report_blocked", reason="checked average(); cannot see why 36 stays 36")])
+out = a.run("fix it")
+tool_msgs = [m["content"] for m in a.messages if m.get("role") == "tool"]
+check("first no-op edit: failure reported unchanged", "The failure is unchanged" in tool_msgs[1], tool_msgs[1][-300:])
+check("second no-op edit: escalation tells it to stop editing the same place",
+      "Stop editing the same place" in tool_msgs[2] and "report_blocked" in tool_msgs[2])
+check("second failing edit: attempts memory lists both tries", "Edits tried on this file so far" in tool_msgs[2] and "+ 0 + 0`" in tool_msgs[2])
+check("report_blocked ends the run with a status", out.startswith("BLOCKED: checked average()") and a.blocked, out)
+
+w = tmpcopy("06_big_file"); a = Agent("fake", str(w), escape=False)
+model.chat = scripted([call("report_blocked", reason="x")])
+a.run("fix it")
+check("report_blocked refused unless escape=True",
+      a.blocked is None and any("not available" in m.get("content", "") for m in a.messages if m.get("role") == "tool"))
+
+w = tmpcopy("06_big_file"); a = Agent("fake", str(w), edits_pending=False) if False else Agent("fake", str(w))
+model.chat = scripted([call("run_tests"), call("run_tests")])
+a.run("fix it")
+tm = [m["content"] for m in a.messages if m.get("role") == "tool"]
+check("repeating run_tests with no edit in between claims no 'unchanged' verdict", "The failure is unchanged" not in tm[1])
+
+w = tmpcopy("08_cross_file"); a = Agent("fake", str(w), repo_map=True)
+model.chat = scripted([{"role": "assistant", "content": "ok"}])
+a.run("fix it")
+first_user = a.messages[1]["content"]
+check("repo map is appended to the task, small, names the callee",
+      "Project map" in first_user and "normalize" in first_user and len(first_user) < 1700, f"{len(first_user)} chars")
+w = tmpcopy("08_cross_file"); a = Agent("fake", str(w))
+model.chat = scripted([{"role": "assistant", "content": "ok"}]); a.run("fix it")
+check("no repo map by default", "Project map" not in a.messages[1]["content"])
+
+w = tmpcopy("08_cross_file"); a = Agent("fake", str(w))
+model.chat = scripted([call("run_tests"), call("read_file", path="pipeline.py"),
+    call("edit_file", path="pipeline.py", old="return normalize(cleaned)", new="return [normalize(v) for v in cleaned]"),
+    call("edit_file", path="utils.py", old="/ (hi + lo)", new="/ (hi - lo)"),
+    call("edit_file", path="pipeline.py", old="return [normalize(v) for v in cleaned]", new="return normalize(cleaned)")])
+out = a.run("fix it")
+tm = [m["content"] for m in a.messages if m.get("role") == "tool"]
+check("08 replay: the broken edit is flagged, the frame hint names utils.py, then the real fix passes",
+      "The failure changed: AssertionError -> TypeError at utils.py:322 in normalize()" in tm[2]
+      and "raised inside utils.py, line 322" in tm[2] and out.startswith("Tests pass"), tm[2][-700:])
+
+# ------------------------------------------------------------------ plugin hygiene
+print("trace plugin")
+import time
+plug_dir = ROOT / "agent" / "plugins"
+check("plugins/ holds only the trace plugin (PYTHONPATH exposes nothing else)",
+      sorted(p.name for p in plug_dir.glob("*.py")) == ["_agent_trace_plugin.py"])
+sys.path.insert(0, str(plug_dir))
+import _agent_trace_plugin as plug
+big = list(range(1_000_000))
+t0 = time.time(); r = plug._repr(big); dt = time.time() - t0
+check("repr of a 1,000,000-item list is short and fast", len(r) <= 70 and dt < 0.05, f"{len(r)} chars, {dt:.3f}s")
+class Bad:
+    def __repr__(self):
+        raise RuntimeError("nope")
+check("a raising __repr__ cannot crash the profiler", isinstance(plug._repr(Bad()), str))
+check("short values are unchanged", plug._repr([0.0, 0.25, 0.5]) == "[0.0, 0.25, 0.5]")
+
+# ------------------------------------------------------------------ evals/run.py
+print("evals/run.py")
+import importlib.util
+spec = importlib.util.spec_from_file_location("evalrun", ROOT / "evals" / "run.py")
+evalrun = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(evalrun)
+evalrun.RESULTS = Path(tempfile.mkdtemp())          # never touch the real results folder
+FIX06 = FIX / "06_big_file"
+fix06 = [call("run_tests"),
+         call("edit_file", path="calc.py", old="return sum(nums) * len(nums)", new="return sum(nums) / len(nums)")]
+
+model.chat = scripted(fix06)
+r = evalrun.run_one(FIX06, "fake")
+check("run_one grades a scripted fix as a pass with diff 2",
+      r["passed"] and r["diff_size"] == 2 and not r["hit_limit"] and r["model_calls"] == 2, str(r))
+saved = list(evalrun.RESULTS.glob("06_big_file-pass-*"))
+check("passing run saved with transcript", len(saved) == 1 and (saved[0] / "transcript.json").exists())
+evalrun.clear_results("06_big_file")
+check("clear_results removes that fixture's runs", not list(evalrun.RESULTS.glob("06_big_file-*")))
+(evalrun.RESULTS / "07_bug_in_middle-pass-x").mkdir()
+evalrun.clear_results("06_big_file")
+check("clear_results leaves other fixtures alone", (evalrun.RESULTS / "07_bug_in_middle-pass-x").exists())
+
+model.chat = scripted(fix06)
+evalrun.run_one(FIX06, "fake", save="fail")
+check("--save fail skips a passing run", not list(evalrun.RESULTS.glob("06_big_file-pass-*")))
+model.chat = scripted([{"role": "assistant", "content": "done"}])
+r = evalrun.run_one(FIX06, "fake", save="fail")
+check("a failing run is graded fail and saved", (not r["passed"]) and len(list(evalrun.RESULTS.glob("06_big_file-fail-*"))) == 1)
+model.chat = scripted(fix06)
+evalrun.run_one(FIX06, "fake", save="none")
+check("--save none writes nothing new", len(list(evalrun.RESULTS.glob("06_big_file-*"))) == 1)
+
+def boom(*a, **k):
+    raise RuntimeError("boom")
+model.chat = boom
+r = evalrun.run_one(FIX06, "fake", save="none")
+check("an agent crash is recorded, not raised", (not r["passed"]) and r["error"] == "RuntimeError: boom", str(r["error"]))
+
 model.chat = real_chat
 print(f"\n{sum(results)}/{len(results)} checks passed")
 sys.exit(0 if all(results) else 1)
