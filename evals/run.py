@@ -141,6 +141,9 @@ def main():
             ok_runs = [r for r in results if r["passed"]]
             passes = len(ok_runs)
 
+            total_pass += passes
+            total_runs += a.runs
+
             def avg(key, rs=results):
                 return sum(r[key] for r in rs) / len(rs) if rs else 0
 
