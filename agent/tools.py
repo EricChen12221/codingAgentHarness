@@ -8,6 +8,7 @@ import sys
 import json
 import tempfile
 import hashlib
+import textwrap
 from pathlib import Path
 
 import os
@@ -24,6 +25,7 @@ SMALL_FILE_LINES = 40      # edit errors dump the whole file only up to this siz
 MAX_DEF_LINES = 40         # longest function body shown at once
 MAX_READ_LINES = 120
 
+_STR_OR_COMMENT = re.compile(r'''("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|#.*''')
 _LINENO = re.compile(r"^\d+: ")
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
@@ -34,6 +36,21 @@ def _digest(text: str) -> str:
 def _snip(text: str, n: int = 70) -> str:
     flat = " ".join(text.split())
     return flat if len(flat) <= n else flat[: n - 3] + "..."
+
+
+def _truthy(v) -> bool:
+    return str(v).strip().lower() in ("true", "1", "yes")
+
+
+def _as_int(v):
+    try:
+        return None if v in (None, "") else int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _wordy(c: str) -> bool:
+    return c.isalnum() or c == "_"
 
 def _strip_line_numbers(s: str) -> str:
     """Undo the 'N: ' prefixes that read_file adds, if every non-empty line has one."""
@@ -163,37 +180,6 @@ class Tools:
             out.append(f"[{len(hits) - 3} more matches not shown; pass path to pick a file]")
         return "\n\n".join(out)
 
-    def list_symbols(self, path: str = "", match: str = "") -> str:
-        if path:
-            p = resolve_in_workspace(self.root, path)
-            files = [q for q, _ in self._walk(p)] if p.is_dir() else [p]
-        else:
-            files = [self.root / f for f in self.source_files()]
-        rows = []
-        for p in files:
-            if p.suffix != ".py" or not p.is_file():
-                continue
-            src, tree = self._parse(p)
-            if tree is None:
-                continue
-            rel = str(p.relative_to(self.root))
-            for node in ast.walk(tree):
-                if not isinstance(node, _DEFS):
-                    continue
-                if match and match.lower() not in node.name.lower():
-                    continue
-                if isinstance(node, ast.ClassDef):
-                    sig = f"class {node.name}"
-                else:
-                    sig = f"def {node.name}({', '.join(a.arg for a in node.args.args)})"
-                rows.append((rel, node.lineno, sig))
-        rows.sort()
-        cap = 60
-        out = [f"{f}:{n}: {sig}" for f, n, sig in rows[:cap]]
-        if len(rows) > cap:
-            out.append(f"[{len(rows) - cap} more not shown; pass match='text' to filter by name]")
-        return "\n".join(out) or "(no definitions found)"
-
     def find_references(self, name: str) -> str:
         hits = []
         for p, rel in self._walk():
@@ -251,6 +237,13 @@ class Tools:
             for e in d["events"][:30]:
                 out.append(f"{'  ' * e['depth']}{e['name']}({e['args']}) -> {e['ret']}   "
                            f"[{e['file']}:{e['line']}]")
+
+            named = [e for e in d["events"][:30] if not e["name"].startswith("<")]
+            if named:
+                deep = max(named, key=lambda e: e["depth"])
+                out.append(f"Innermost function called: {deep['name']} in {deep['file']}. "
+                        "If its return value is wrong, fix it there.")
+                
             if d["truncated"] or len(d["events"]) > 30:
                 out.append("  ...[trace truncated]")
         return ("\n" + "\n".join(out)) if out else ""
@@ -368,7 +361,7 @@ class Tools:
         """Find the unique span of whole lines in `text` whose code (ignoring trailing
         comments/whitespace) equals the lines in `old`. Returns the exact original span."""
         def norm(line: str) -> str:
-            return line.split("#")[0].strip()
+            return _STR_OR_COMMENT.sub(lambda m: m.group(1) or "", line).strip()
         want = [norm(l) for l in old.strip("\n").split("\n")]
         want = [w for w in want if w]
         if not want:
@@ -401,22 +394,59 @@ class Tools:
         if text.count(old) != 1:
             fixed = self._fuzzy_old(text, old)
             if fixed:
+                first = next(l for l in fixed.split("\n") if l.strip())
+                indent = first[:len(first) - len(first.lstrip())]
+                new = textwrap.indent(textwrap.dedent(new), indent)
                 old = fixed
         return old, new
 
-    def _splice(self, p, text, old, new):
-        """Return (updated_text, None) or (None, error_message)."""
-        idx = text.index(old)
-        prefix = text[text.rfind("\n", 0, idx) + 1: idx]
-        candidates = []
-        if prefix and not prefix.strip() and "\n" in new and not new.startswith((" ", "\t")):
-            first, *rest = new.split("\n")
-            candidates.append("\n".join([first] + [prefix + l if l.strip() else l for l in rest]))
-        candidates.append(new)
+    @staticmethod
+    def _positions(text: str, old: str) -> list:
+        """Start index of every place `old` occurs. When it occurs more than once, matches that
+        are really part of a longer token are ignored, so `* 10` does not match inside `* 100`
+        (which would otherwise turn an already-fixed line into `* 1000`)."""
+        if not old:
+            return []
+        raw, i = [], text.find(old)
+        while i != -1:
+            raw.append(i)
+            i = text.find(old, i + len(old))
+        if len(raw) < 2:
+            return raw
+        keep = []
+        for i in raw:
+            before = text[i - 1] if i else ""
+            after = text[i + len(old)] if i + len(old) < len(text) else ""
+            if _wordy(old[0]) and _wordy(before):
+                continue
+            if _wordy(old[-1]) and _wordy(after):
+                continue
+            keep.append(i)
+        return keep or raw
 
+    def _splice(self, p, text, old, new, positions=None):
+        """Replace `old` at each of `positions` (default: its only match).
+        Return (updated_text, None) or (None, error_message)."""
+        positions = sorted(positions or [text.index(old)])
+
+        def build(reindent: bool) -> str:
+            out, last = [], 0
+            for idx in positions:
+                prefix = text[text.rfind("\n", 0, idx) + 1: idx]
+                rep = new
+                if reindent and prefix and not prefix.strip() and "\n" in new \
+                        and not new.startswith((" ", "\t")):
+                    first, *rest = new.split("\n")
+                    rep = "\n".join([first] + [prefix + l if l.strip() else l for l in rest])
+                out += [text[last:idx], rep]
+                last = idx + len(old)
+            out.append(text[last:])
+            return "".join(out)
+
+        literal, reindented = build(False), build(True)
+        candidates = ([reindented] if reindented != literal else []) + [literal]
         err = None
-        for cand in candidates:
-            attempt = text[:idx] + cand + text[idx + len(old):]
+        for attempt in candidates:
             if p.suffix != ".py":
                 return attempt, None
             try:
@@ -428,9 +458,38 @@ class Tools:
         lines = attempt.splitlines()
         bad = lines[e.lineno - 1].strip() if e.lineno and e.lineno <= len(lines) else ""
         return None, (f"ERROR: this edit would create a syntax error ({e.msg}) at:\n    {bad}\n"
-                    "The file was NOT changed. Write 'new' as several lines, one statement per "
-                    "line, each with its own indentation. For example:\n"
-                    "    if cond:\n        return a\n    else:\n        return b")
+                      "The file was NOT changed. Write 'new' as several lines, one statement per "
+                      "line, each with its own indentation. For example:\n"
+                      "    if cond:\n        return a\n    else:\n        return b")
+
+    def _ambiguous_error(self, path, p, text, old, positions, limit: int = 8) -> str:
+        """'old' matches several places: list them (line, enclosing function, the line itself) and
+        say how to choose, instead of asking the model to rebuild a longer unique snippet."""
+        lines = text.split("\n")
+        tree = None
+        if p.suffix == ".py":
+            try:
+                tree = ast.parse(text)
+            except SyntaxError:
+                pass
+        rows = []
+        for k, i in enumerate(positions[:limit], 1):
+            ln = text.count("\n", 0, i) + 1
+            fn = None
+            if tree is not None:
+                best = None
+                for node in ast.walk(tree):
+                    if isinstance(node, _DEFS) and node.lineno <= ln <= node.end_lineno:
+                        if best is None or node.end_lineno - node.lineno < best.end_lineno - best.lineno:
+                            best = node
+                fn = best.name if best else None
+            where = f"line {ln}" + (f", in {fn}()" if fn else "")
+            rows.append(f"  {k}. {where}:  {lines[ln - 1].strip()[:90]}")
+        more = f"\n  ...and {len(positions) - limit} more" if len(positions) > limit else ""
+        return (f"ERROR: 'old' matches {len(positions)} places in {path}, so nothing was changed:\n"
+                + "\n".join(rows) + more + "\nCall edit_file again with the same path, old and new, "
+                f"plus occurrence=N to change only that one, or replace_all=true to change all "
+                f"{len(positions)}.")
 
     def _mismatch_error(self, path, text, old, count) -> str:
         """Small files: show the whole file. Big files: show only the neighborhood of the
@@ -470,7 +529,7 @@ class Tools:
         return lo + 1, hi, body
 
     # mutating tools (gated by the human)
-    def edit_file(self, path, old, new):
+    def edit_file(self, path, old, new, occurrence=None, replace_all=False):
         p = resolve_in_workspace(self.root, path)
         if is_protected(self.root, p):
             return self._protected_error()
@@ -478,14 +537,31 @@ class Tools:
             return "ERROR: read_file this file first, then retry the edit."
 
         text = p.read_text()
-        old, new = self._resolve_old(text, old, new)
+        positions = self._positions(text, old)
+        if not positions:                                  # no exact match: strip prefixes / fuzzy
+            old, new = self._resolve_old(text, old, new)
+            positions = self._positions(text, old)
         if old == new:
-            return "ERROR: 'old' and 'new' are identical. This edit changes nothing."
-        count = text.count(old)
-        if count != 1:
-            return self._mismatch_error(path, text, old, count)
+            return ("ERROR: 'new' is the same as the current code. 'new' must be the CORRECTED line. "
+        "Work out what the line should return for the failing test's inputs.")
+        if not positions:
+            return self._mismatch_error(path, text, old, 0)
 
-        updated, err = self._splice(p, text, old, new)
+        if len(positions) > 1:
+            occ = _as_int(occurrence)
+            if _truthy(replace_all):
+                chosen = positions
+            elif occ is not None:
+                if not 1 <= occ <= len(positions):
+                    return (f"ERROR: occurrence must be between 1 and {len(positions)}; "
+                            "'old' matches that many places.")
+                chosen = [positions[occ - 1]]
+            else:
+                return self._ambiguous_error(path, p, text, old, positions)
+        else:
+            chosen = positions
+
+        updated, err = self._splice(p, text, old, new, chosen)
         if err:
             return err
 
@@ -506,13 +582,17 @@ class Tools:
         self.cur = candidate
         self.states.append(wd)
         self.attempts.setdefault(key, []).append((_snip(old), _snip(new)))
-        change = self._change_summary(text, updated)
+        change = self._change_summary(text, updated, max_lines=8 if len(chosen) == 1 else 14)
+        places = f" ({len(chosen)} places)" if len(chosen) > 1 else ""
         if len(updated.splitlines()) <= SMALL_FILE_LINES:
             numbered = "\n".join(f"{i}: {l}" for i, l in enumerate(updated.splitlines(), 1))
-            return (f"Edited {path}. The file now reads exactly as follows, so do not read it again:\n"
+            return (f"Edited {path}{places}. Change:\n{change}\nFile contents now (no need to re-read "
+                    "this file; if the failure now points at a different file, read that one):\n"
                     f"{truncate(numbered)}\nNow call run_tests.")
         lo, hi, body = self._changed_region(text, updated)
-        return (f"Edited {path}. Change:\n{change}\nLines {lo}-{hi} now read:\n{body}\n"
+        if hi - lo > 60:                                   # many edits far apart: the change list is enough
+            body = "(changed lines are listed above)"
+        return (f"Edited {path}{places}. Change:\n{change}\nLines {lo}-{hi} now read:\n{body}\n"
                 "The rest of the file is unchanged. Now call run_tests.")
 
     def create_file(self, path: str, content: str) -> str:
@@ -592,22 +672,24 @@ SCHEMAS = [
           {"path": S, "start": {"type": "integer"}, "end": {"type": "integer"}}, ["path"]),
     _tool("search_files", "Regex search across project files.",
           {"pattern": S, "path": S}, ["pattern"]),
-    _tool("edit_file", "Replace one exact snippet in a file. 'old' and 'new' must be whole lines "
-          "including leading indentation. 'old' must appear exactly once. User approves.",
-          {"path": S, "old": S, "new": S}, ["path", "old", "new"]),
+    _tool("edit_file", "Replace a snippet in a file. 'old' and 'new' must be whole lines including "
+          "leading indentation. If 'old' appears in several places you are told where; then pass "
+          "occurrence=N to change one of them, or replace_all=true to change all. User approves.",
+          {"path": S, "old": S, "new": S, "occurrence": {"type": "integer"},
+           "replace_all": {"type": "boolean"}}, ["path", "old", "new"]),
     _tool("create_file", "Create a new file. User approves.",
           {"path": S, "content": S}, ["path", "content"]),
     _tool("run_tests", "Run the test suite (pytest/unittest/npm test only). User approves.",
           {"command": S}),
-    _tool("list_symbols", "List function and class definitions (name and line number) in a file or "
-          "the whole project. Use match to filter by name.", {"path": S, "match": S}),
     _tool("get_function", "Show the source of one function or class by name, with line numbers.",
           {"name": S, "path": S}, ["name"]),
     _tool("find_references", "Find every place a function, class or variable name is used.",
           {"name": S}, ["name"]),
+    _tool("report_blocked", "Give up and report that you are stuck. Use it only after two different "
+          "hypotheses failed. Say what you checked and what you would need.", {"reason": S}, ["reason"]),
 ]
 
 TOOL_NAMES = {s["function"]["name"] for s in SCHEMAS}
 NAV_TOOLS = {"list_symbols", "get_function", "find_references"}
 ESCAPE_TOOLS = {"report_blocked"}
-BASE_TOOLS = TOOL_NAMES - NAV_TOOLS
+BASE_TOOLS = TOOL_NAMES - NAV_TOOLS - ESCAPE_TOOLS

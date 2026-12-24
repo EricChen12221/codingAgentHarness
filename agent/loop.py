@@ -32,8 +32,12 @@ CTX_FRACTION = 0.62          # send at most this share of num_ctx; the rest is s
 VERIFY_CHARS = 2500          # cap on the test output appended to an edit result
 
 
+FORMAT_ERROR = ("Your tool call was NOT run because it is not valid JSON. "
+                "Send it again, using double quotes around every string "
+                'and \\" for quotes inside a string.')
+
 def extract_text_tool_call(content: str):
-    """Fallback: find a {"name":..., "arguments":...} object anywhere in the text."""
+    """Return (calls, error). Both are None if the reply is just ordinary text."""
     decoder = json.JSONDecoder()
     for i, ch in enumerate(content):
         if ch != "{":
@@ -44,8 +48,11 @@ def extract_text_tool_call(content: str):
             continue
         if isinstance(data, dict) and "name" in data and "arguments" in data:
             return [{"function": {"name": data["name"],
-                                  "arguments": data["arguments"] or {}}}]
-    return None
+                                  "arguments": data["arguments"] or {}}}], None
+
+    if '"name"' in content and '"arguments"' in content:
+        return None, FORMAT_ERROR
+    return None, None
 
 
 class Agent:
@@ -112,7 +119,7 @@ class Agent:
     def _record_tests(self, result: str, edited: bool) -> bool:
         """Update test state from a run_tests result. Returns True if the tests failed."""
         if result.startswith(("ERROR", "REJECTED")):
-            return False
+            return False, ""
         self.tests_passing = result.startswith("exit code 0")
         if self.tests_passing:
             self.fail_streak = 0
@@ -159,9 +166,18 @@ class Agent:
             reply = self._chat(self.schemas)
             self.messages.append(reply)
             native = reply.get("tool_calls")
-            calls = native or extract_text_tool_call(reply.get("content", "")) or []
+            error = None
+            if native:
+                calls = native
+            else:
+                calls, error = extract_text_tool_call(reply.get("content", ""))
+                calls = calls or []
             if calls and not native:
                 self.text_calls += len(calls)
+
+            if error:
+                self.messages.append({"role": "user", "content": error})
+                continue
 
             if not calls:
                 if self.tests_passing is False and self.nudges < 3:
@@ -181,23 +197,36 @@ class Agent:
 
                 if self.allowed is not None and name not in self.allowed:
                     result = f"ERROR: tool '{name}' is not available to you."
+                elif name == "run_tests" and self.tests_passing is False and not self.edits_pending:
+                    result = ("ERROR: tests were not run because no file has changed. Code written "
+                              "in your reply does NOT change any file. Call edit_file, with the "
+                              "'def' line included in 'old' and 'new' so the match is unique.")
+                elif name == "read_file" and self.repeats[key] > 1:   # your condition may differ slightly
+                    result = ("ERROR: you already have this code. If the line you want to change is not "
+                            "in it, the bug is in another function. Read a function this code calls.")
                 elif self.repeats[key] > 3 and name not in READ_ONLY and name != "run_tests":
                     result = "ERROR: you've made this exact call 3 times. Try a different approach."
                 elif self.failed.get(key, 0) >= 2:
-                    result = ("ERROR: this exact call has failed twice already. "
-                              "Read the file again and change your approach.")
+                    result = ("ERROR: this exact call has failed twice. Do not send it again. Check that "
+                            "'old' is really in that file; the bug may be in a function it calls.")
                 else:
                     #auto-verify
                     result = self.tools.call(name, args)
 
                     if name == "report_blocked":
                         self.blocked = str(args.get("reason", "")) or "no reason given"
+                    elif name == "create_file" and result.startswith("Created"):
+                        self.edits_pending = True
                     elif name == "edit_file" and result.startswith("Edited"):
                         self.edits_pending = True
                         # auto-verify: run the tests right after a successful edit
+                        self.repeats = {k: v for k, v in self.repeats.items() if k[0] != "read_file"}
                         if "run_tests" in self.allowed:
                             verify = truncate(self.tools.call("run_tests", {}), VERIFY_CHARS)
                             failed, note = self._record_tests(verify, edited=True)
+                            if failed and note.startswith("The failure changed") and "AssertionError" in note:
+                                note += (f" Your edit to {args.get('path')} stopped the crash, but the value is still "
+                                        "wrong. Recheck the line you just changed before editing another file.")
                             self.edits_pending = False
                             test_failed = test_failed or failed
                             result = (result.replace("Now call run_tests.", "").rstrip()
@@ -211,11 +240,6 @@ class Agent:
                             result += self._guidance(note, None)
 
                     # (your existing failed/pop bookkeeping stays right here, unchanged)
-                    if result.startswith(("ERROR", "REJECTED")):
-                        self.failed[key] = self.failed.get(key, 0) + 1
-                    else:
-                        self.failed.pop(key, None)
-
                     if result.startswith(("ERROR", "REJECTED")):
                         self.failed[key] = self.failed.get(key, 0) + 1
                     else:
