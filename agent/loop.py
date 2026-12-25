@@ -20,7 +20,7 @@ THINK_PROMPT = ("The tests failed. Do not call a tool. In two sentences: what va
                 "test expect, what does the code return for that input, and what exact change "
                 "to the source makes it return the expected value? The test is correct and "
                 "cannot be changed. Only the source code can change.")
-ACT_PROMPT = "Now make that change with edit_file."
+ACT_PROMPT = "Now make that change with edit_file or insert_lines."
 NUDGE_PROMPT = ("The tests are still failing, so you are not done. Do not describe a plan. "
                 "Call a tool now: use list_files or search_files to find where the failing "
                 "function is defined, then read_file on it.")
@@ -58,6 +58,7 @@ class Agent:
     def __init__(self, model_name, workspace, verbose=False, system=SYSTEM,
                  tool_names=None, max_steps=MAX_STEPS, stop_on_pass=True, think_after=0, 
                  nav=False, hint=True, trace=False, escape=False, repo_map=False, drop=()):
+        self._system = system
         self.model_name = model_name
         self.workspace = workspace
         self.tools = Tools(workspace, hint=hint, trace=trace)
@@ -170,7 +171,7 @@ class Agent:
         last = next((m for m in reversed(self.messages) if m.get("role") == "assistant"), {})
         prose = (" Code you write in a message does not change any file."
                  if "```" in (last.get("content") or "") else "")
-        return ("ERROR: no file changed since last test run. " + prose + "To change code, call edit_file with path, old and new")
+        return ("ERROR: no file changed since last test run. " + prose + "To change code, call edit_file with path, old, and new or insert_lines with path, line, and content")
     
     def _guidance(self, note: str, path) -> str:
         """Text appended to a failing test result: the edit's effect, an escalation if the last
@@ -255,7 +256,7 @@ class Agent:
                         if "run_tests" in self.allowed:
                             verify = truncate(self.tools.call("run_tests", {}), VERIFY_CHARS)
                             failed, note = self._record_tests(verify, edited=True)
-                            if failed and note.startswith("The failure changed") and "AssertionError" in note:
+                            if failed and note.startswith("The failure changed") and "-> AssertionError" in note:
                                 note += (f" Your edit to {args.get('path')} stopped the crash, but the value is still "
                                         "wrong. Recheck the line you just changed before editing another file.")
                             self.edits_pending = False
@@ -263,6 +264,10 @@ class Agent:
                             result = (result.replace("Now call run_tests.", "").rstrip()
                                       + "\n\nTests after your edit:\n" + verify
                                       + (self._guidance(note, args.get("path")) if failed else ""))
+                    elif name == "create_file" and result.startswith("Created"):
+                        self.edits_pending = True
+                        self.tests_fresh = False
+                        self.failed.pop(("run_tests", "{}"), None)
                     elif name == "run_tests":
                         failed, note = self._record_tests(result, edited=self.edits_pending)
                         self.edits_pending = False
@@ -288,7 +293,7 @@ class Agent:
                         rp = None
                     if rp:
                         self.msg_paths[idx] = rp
-                        if name == "edit_file":
+                        if name in ("edit_file", "insert_lines"):
                             for i, pth in self.msg_paths.items():
                                 if pth == rp and i < idx:
                                     self.stale.add(i)

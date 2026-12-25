@@ -285,18 +285,12 @@ class Tools:
         out = []
         for line in lines[:2]:                       # at most two failing tests
             d = json.loads(line)
-            out.append(f"Execution trace of failing test {d['test']} "
-                       "(project functions that ran, with real values):")
+            out.append(f"Execution trace of failing test {d['test']} (project functions that ran, with real values):")
             for e in d["events"][:30]:
-                out.append(f"{'  ' * e['depth']}{e['name']}({e['args']}) -> {e['ret']}   "
-                           f"[{e['file']}:{e['line']}]")
+                out.append(f"{'  ' * e['depth']}{e['name']}({e['args']}) -> {e['ret']}   [{e['file']}:{e['line']}]")
 
-            named = [e for e in d["events"][:30] if not e["name"].startswith("<")]
-            if named:
-                deep = max(named, key=lambda e: e["depth"])
-                out.append(f"Innermost function called: {deep['name']} in {deep['file']}. "
-                        "If its return value is wrong, fix it there.")
-                
+            out.append("Find the first wrong value in this trace. A caller can be wrong "
+                "even when the functions it calls return correct values.")
             if d["truncated"] or len(d["events"]) > 30:
                 out.append("  ...[trace truncated]")
         return ("\n" + "\n".join(out)) if out else ""
@@ -500,6 +494,17 @@ class Tools:
                 if bare.count(old) == 1 and m.start() == i + old.find("\n") + 1:
                     head, rest = new.split("\n", 1)
                     return text[i:i + len(old) + len(doc)], head + "\n" + doc + rest
+        if text.count(old) == 0:
+            o, n = old.split("\n"), new.split("\n")
+            while len(o) > 1 and len(n) > 1 and o[0] == n[0]:
+                o.pop(0)
+                n.pop(0)
+            while len(o) > 1 and len(n) > 1 and o[-1] == n[-1]:
+                o.pop()
+                n.pop()
+            short = "\n".join(o)
+            if short.strip() and text.count(short) == 1:
+                return short, "\n".join(n)
         return old, new
 
     @staticmethod
