@@ -8,14 +8,12 @@ from .context import trim
 from .tools import BASE_TOOLS, ESCAPE_TOOLS, NAV_TOOLS, SCHEMAS, Tools
 from .safety import resolve_in_workspace, truncate
 
-SYSTEM_SHORT = """You are a coding assistant working inside one project directory.
+SYSTEM = """You are a coding assistant working inside one project directory.
 - Test files are read-only. Fix the source code so the tests pass.
 - The bug may be in a helper or module that the failing function calls or imports, not only in the function the test names.
 - Read a file before editing it.
 - After editing, run the tests.
 - When the tests pass, reply with a one-sentence summary and no tool call."""
-
-SYSTEM = SYSTEM_SHORT
 
 THINK_PROMPT = ("The tests failed. Do not call a tool. In two sentences: what value does the "
                 "test expect, what does the code return for that input, and what exact change "
@@ -30,7 +28,7 @@ MAX_STEPS = 12
 READ_ONLY = {"list_files", "read_file", "search_files"} | NAV_TOOLS
 CTX_FRACTION = 0.62          # send at most this share of num_ctx; the rest is schemas + reply
 VERIFY_CHARS = 2500          # cap on the test output appended to an edit result
-
+IDLE_LIMIT = 3
 
 FORMAT_ERROR = ("Your tool call was NOT run because it is not valid JSON. "
                 "Send it again, using double quotes around every string "
@@ -68,10 +66,13 @@ class Agent:
         self.allowed = set(tool_names)
         self.schemas = [s for s in SCHEMAS if s["function"]["name"] in self.allowed]
         self.max_steps = max_steps
+
+        #Helpers
         self.stop_on_pass = stop_on_pass      # end the run as soon as the tests go green
         self.think_after = think_after        # 0 = never; N = think after N failing runs in a row
         self.repo_map = repo_map
         self.verbose = verbose
+
         self.messages = [{"role": "system", "content": system}]
 
         self.failed = {}
@@ -79,13 +80,19 @@ class Agent:
         self.msg_paths = {}                   # message index -> resolved file path
         self.stale = set()                    # message indices whose content is out of date
 
+        #Help with getting model out of cycles 
         self.tests_passing = None
         self.fail_streak = 0
         self.last_sig = None                  # signature of the most recent failing test run
         self.no_progress = 0                  # consecutive edits that left the failure unchanged
         self.edits_pending = False            # an edit happened since the last test run
+        self.tests_fresh = False              # tests were run and no file has changed since
         self.blocked = None                   # reason, if the model called report_blocked
-        self._mapped = False
+        self.idle_runs = 0                    # tests re-runs requested while nothing had changed
+        
+        self._mapped = False                  # one-time variable to add repo_map
+
+        #Run metrics
         self.steps = 0
         self.model_calls = 0
         self.max_prompt_tokens = 0
@@ -107,6 +114,27 @@ class Agent:
             out.append(m)
         return out
 
+    def rollback(self, n: int):
+        """Drop everything added since history had 'n' messages (an interrupted run)."""
+        del self.messages[n:]
+        self.msg_paths = {i: p for i, p in self.msg_paths.items() if i < n}
+        self.stale = {i for i in self.stale if i < n}
+
+    def after_undo(self):
+        """user undid model's edits"""
+        self.stale.update(self.msg_paths)
+        self.messages.append({"role": "user", "content":
+            "[The user undid all of your file chages. The files are in their original state "
+            "before this session. Read a file again before editing it.]"})
+
+    def reset(self):
+        """Start a fresh conversation; files and the undo history are untouched"""
+        self.messages = [{"role": "system", "content": self._system}]
+        for d in (self.failed, self.msg_paths, self.repeats):
+            d.clear()
+        self.stale.clear()
+        self.tests_passing = None
+
     def _chat(self, tools):
         budget = int(model.NUM_CTX * CTX_FRACTION)
         reply = model.chat(self.model_name, trim(self.view(), budget), tools)
@@ -120,6 +148,7 @@ class Agent:
         """Update test state from a run_tests result. Returns True if the tests failed."""
         if result.startswith(("ERROR", "REJECTED")):
             return False, ""
+        self.tests_fresh = True
         self.tests_passing = result.startswith("exit code 0")
         if self.tests_passing:
             self.fail_streak = 0
@@ -135,6 +164,13 @@ class Agent:
         self.last_sig = cur
         return True, note
 
+    def _idle_message(self) -> str:
+        """Refusal for a test re-run when no file changed."""
+        last = next((m for m in reversed(self.messages) if m.get("role") == "assistant"), {})
+        prose = (" Code you write in a message does not change any file."
+                 if "```" in (last.get("content") or "") else "")
+        return ("ERROR: no file changed since last test run. " + prose + "To change code, call edit_file with path, old and new")
+    
     def _guidance(self, note: str, path) -> str:
         """Text appended to a failing test result: the edit's effect, an escalation if the last
         edits changed nothing, and a one-line memory of edits already tried on this file."""
@@ -157,6 +193,7 @@ class Agent:
         self.tests_passing = None
         self.fail_streak = 0
         self.last_sig, self.no_progress, self.edits_pending = None, 0, False
+        self.tests_fresh, self.idle_runs = False, 0
         if self.repo_map and not self._mapped:
             user_input += "\n\n" + self.tools.repo_map()
             self._mapped = True
@@ -166,18 +203,9 @@ class Agent:
             reply = self._chat(self.schemas)
             self.messages.append(reply)
             native = reply.get("tool_calls")
-            error = None
-            if native:
-                calls = native
-            else:
-                calls, error = extract_text_tool_call(reply.get("content", ""))
-                calls = calls or []
+            calls = native or extract_text_tool_call(reply.get("content", "")) or []
             if calls and not native:
                 self.text_calls += len(calls)
-
-            if error:
-                self.messages.append({"role": "user", "content": error})
-                continue
 
             if not calls:
                 if self.tests_passing is False and self.nudges < 3:
@@ -195,22 +223,17 @@ class Agent:
                 key = (name, json.dumps(args, sort_keys=True))
                 self.repeats[key] = self.repeats.get(key, 0) + 1
 
-                if self.allowed is not None and name not in self.allowed:
+                if name not in self.allowed:
                     result = f"ERROR: tool '{name}' is not available to you."
-                elif name == "run_tests" and self.tests_passing is False and not self.edits_pending:
-                    result = ("ERROR: tests were not run because no file has changed. Code written "
-                              "in your reply does NOT change any file. Call edit_file, with the "
-                              "'def' line included in 'old' and 'new' so the match is unique.")
-                elif name == "read_file" and self.repeats[key] > 1:   # your condition may differ slightly
-                    result = ("ERROR: you already have this code. If the line you want to change is not "
-                            "in it, the bug is in another function. Read a function this code calls.")
+                elif name == "run_tests" and self.tests_fresh:
+                    self.idle_runs += 1
+                    result = self._idle_message()
                 elif self.repeats[key] > 3 and name not in READ_ONLY and name != "run_tests":
                     result = "ERROR: you've made this exact call 3 times. Try a different approach."
                 elif self.failed.get(key, 0) >= 2:
                     result = ("ERROR: this exact call has failed twice. Do not send it again. Check that "
                             "'old' is really in that file; the bug may be in a function it calls.")
                 else:
-                    #auto-verify
                     result = self.tools.call(name, args)
 
                     if name == "report_blocked":
@@ -219,8 +242,8 @@ class Agent:
                         self.edits_pending = True
                     elif name == "edit_file" and result.startswith("Edited"):
                         self.edits_pending = True
+                        self.tests_fresh = False
                         # auto-verify: run the tests right after a successful edit
-                        self.repeats = {k: v for k, v in self.repeats.items() if k[0] != "read_file"}
                         if "run_tests" in self.allowed:
                             verify = truncate(self.tools.call("run_tests", {}), VERIFY_CHARS)
                             failed, note = self._record_tests(verify, edited=True)
@@ -266,6 +289,10 @@ class Agent:
 
             if self.blocked is not None:
                 return f"BLOCKED: {self.blocked}"
+
+            if self.idle_runs >= IDLE_LIMIT:
+                return ("Stopped: the model kept re-running the tests without changing any file"
+                        f"({self.idle_runs} times).")
             
             # the harness knows the tests are green, so the run is over
             if self.stop_on_pass and self.tests_passing:

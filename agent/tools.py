@@ -1,21 +1,21 @@
 """Tool implementations + JSON schemas the model sees."""
-import ast
-import difflib
 import re
-import shlex
-import subprocess
+import os
+import ast
 import sys
 import json
-import tempfile
+import shlex
 import hashlib
+import difflib
 import textwrap
+import tempfile
+import subprocess
+
 from pathlib import Path
 
-import os
-
+from . import signature as sig
 from .safety import (SKIP_DIRS, ask_approval, command_allowed,
                      resolve_in_workspace, is_protected, truncate)
-from . import signature as sig
 
 
 
@@ -25,8 +25,9 @@ SMALL_FILE_LINES = 40      # edit errors dump the whole file only up to this siz
 MAX_DEF_LINES = 40         # longest function body shown at once
 MAX_READ_LINES = 120
 
-_STR_OR_COMMENT = re.compile(r'''("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|#.*''')
 _LINENO = re.compile(r"^\d+: ")
+_ASSERT_TEXT = re.compile(r"^\s*(?:E\s+)?assert\s+(.+)$", re.M)
+_STR_OR_COMMENT = re.compile(r"""("(?:\\.|[^"\\])*" | '(?:\\.|[^'\\])*') | \#.*$""", re.VERBOSE)
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
 def _digest(text: str) -> str:
@@ -60,11 +61,32 @@ def _strip_line_numbers(s: str) -> str:
         return "\n".join(_LINENO.sub("", l, count=1) for l in lines)
     return s
 
+def _asserted_call_names(output: str) -> list[str]:
+    names = []
+    for expr_src in _ASSERT_TEXT.findall(output):
+        # Strip pytest's trailing "where ..." annotation if present
+        expr_src = expr_src.split("\n", 1)[0].strip()
+        try:
+            tree = ast.parse(expr_src, mode="eval")
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    names.append(node.func.id)
+                elif isinstance(node.func, ast.Attribute):
+                    names.append(node.func.attr)
+    return list(dict.fromkeys(names))
+
 class Tools:
-    def __init__(self, root: str, hint: bool = True, trace: bool = False):
+    def __init__(self, root: str, hint: bool = True, trace: bool = False, trust_tests: bool = False):
         self.root = Path(root).resolve()
         self.hint = hint
         self.trace = trace
+        self.trust_tests = trust_tests
+
+        self.backups = {} 
+        self.created = set()
         self.read_since_edit = set()
 
         # Oscillation guard. A "state" is the set of files whose content differs from how it was
@@ -180,6 +202,37 @@ class Tools:
             out.append(f"[{len(hits) - 3} more matches not shown; pass path to pick a file]")
         return "\n\n".join(out)
 
+    def list_symbols(self, path: str = "", match: str = "") -> str:
+        if path:
+            p = resolve_in_workspace(self.root, path)
+            files = [q for q, _ in self._walk(p)] if p.is_dir() else [p]
+        else:
+            files = [self.root / f for f in self.source_files()]
+        rows = []
+        for p in files:
+            if p.suffix != ".py" or not p.is_file():
+                continue
+            src, tree = self._parse(p)
+            if tree is None:
+                continue
+            rel = str(p.relative_to(self.root))
+            for node in ast.walk(tree):
+                if not isinstance(node, _DEFS):
+                    continue
+                if match and match.lower() not in node.name.lower():
+                    continue
+                if isinstance(node, ast.ClassDef):
+                    label = f"class {node.name}"
+                else:
+                    label = f"def {node.name}({', '.join(a.arg for a in node.args.args)})"
+                rows.append((rel, node.lineno, label))
+        rows.sort()
+        cap = 60
+        out = [f"{f}:{n}: {label}" for f, n, label in rows[:cap]]
+        if len(rows) > cap:
+            out.append(f"[{len(rows) - cap} more not shown; pass match='text' to filter by name]")
+        return "\n".join(out) or "(no definitions found)"
+
     def find_references(self, name: str) -> str:
         hits = []
         for p, rel in self._walk():
@@ -211,7 +264,7 @@ class Tools:
     #Test-output helpers 
     def _locate_hint(self, output: str) -> str:
         short, long_ = [], []
-        for name in dict.fromkeys(re.findall(r"assert\s+(\w+)\(", output)):
+        for name in _asserted_call_names(output):
             for p, node, lines in self._find_defs(name):
                 if len(lines) <= INLINE_MIN_LINES:
                     short.append(f"{name} is defined in {p.relative_to(self.root)}")
@@ -356,6 +409,46 @@ class Tools:
                 + "\nLook somewhere else: the innermost frame of the traceback, the functions "
                   "this code calls, or the inputs the test uses.")
 
+    #session changes
+    def session_changes(self) -> list:
+        """[(relative path, 'created' | 'modified')] for files this session changed."""
+        out = []
+        for key in sorted(self.created):
+            if Path(key).exists():
+                out.append((str(Path(key).relative_to(self.root)), "created"))
+        for key, before in sorted(self.backups.items()):
+            if key not in self.created and Path(key).exists() and Path(key).read_text() != before:
+                out.append((str(Path(key).relative_to(self.root)), "modified"))
+        return sorted(out)
+
+    def session_diff(self) -> str:
+        parts = []
+        for rel, status in self.session_changes():
+            p = self.root / rel
+            before = [] if status == "created" else self.backups[str(p)].splitlines(True)
+            parts.append("".join(difflib.unified_diff(
+                before, p.read_text().splitlines(True),
+                "/dev/null" if status == "created" else f"a/{rel}", f"b/{rel}")))
+        return "\n".join(parts)
+
+    def undo_session(self) -> list:
+        """Restore every file this session modified and remove every file it created."""
+        done = []
+        for key in sorted(self.created):
+            if Path(key).exists():
+                Path(key).unlink()
+                done.append(f"removed {Path(key).relative_to(self.root)}")
+        for key, before in sorted(self.backups.items()):
+            p = Path(key)
+            if key not in self.created and p.exists() and p.read_text() != before:
+                p.write_text(before)
+                done.append(f"restored {p.relative_to(self.root)}")
+        self.backups.clear()
+        self.created.clear()
+        self.read_since_edit.clear()
+        self.reset_history()
+        return done
+
     #edit helpers
     def _fuzzy_old(self, text: str, old: str) -> str | None:
         """Find the unique span of whole lines in `text` whose code (ignoring trailing
@@ -438,6 +531,7 @@ class Tools:
                         and not new.startswith((" ", "\t")):
                     first, *rest = new.split("\n")
                     rep = "\n".join([first] + [prefix + l if l.strip() else l for l in rest])
+                
                 out += [text[last:idx], rep]
                 last = idx + len(old)
             out.append(text[last:])
@@ -461,6 +555,21 @@ class Tools:
                       "The file was NOT changed. Write 'new' as several lines, one statement per "
                       "line, each with its own indentation. For example:\n"
                       "    if cond:\n        return a\n    else:\n        return b")
+
+    def _append(self, p, text, new):
+        """Add `new` at the end of the file (edit_file with an empty 'old')."""
+        if not new.strip():
+            return None, "ERROR: 'new' is empty; there is nothing to add."
+        body = text.rstrip("\n")
+        updated = (body + "\n\n\n" if body else "") + new.strip("\n") + "\n"
+        if p.suffix == ".py":
+            try:
+                compile(updated, str(p), "exec")
+            except SyntaxError as e:
+                return None, (f"ERROR: this addition would create a syntax error ({e.msg}, line "
+                              f"{e.lineno}), so the file was NOT changed. Write complete, correctly "
+                              "indented code.")
+        return updated, None
 
     def _ambiguous_error(self, path, p, text, old, positions, limit: int = 8) -> str:
         """'old' matches several places: list them (line, enclosing function, the line itself) and
@@ -537,31 +646,35 @@ class Tools:
             return "ERROR: read_file this file first, then retry the edit."
 
         text = p.read_text()
-        positions = self._positions(text, old)
-        if not positions:                                  # no exact match: strip prefixes / fuzzy
-            old, new = self._resolve_old(text, old, new)
-            positions = self._positions(text, old)
-        if old == new:
-            return ("ERROR: 'new' is the same as the current code. 'new' must be the CORRECTED line. "
-        "Work out what the line should return for the failing test's inputs.")
-        if not positions:
-            return self._mismatch_error(path, text, old, 0)
-
-        if len(positions) > 1:
-            occ = _as_int(occurrence)
-            if _truthy(replace_all):
-                chosen = positions
-            elif occ is not None:
-                if not 1 <= occ <= len(positions):
-                    return (f"ERROR: occurrence must be between 1 and {len(positions)}; "
-                            "'old' matches that many places.")
-                chosen = [positions[occ - 1]]
-            else:
-                return self._ambiguous_error(path, p, text, old, positions)
+        if old == "":
+            positions = chosen = [len(text)]
+            updated, err = self._append(p, text, new)
         else:
-            chosen = positions
+            positions = self._positions(text, old)
+            if not positions:                                  # no exact match: strip prefixes / fuzzy
+                old, new = self._resolve_old(text, old, new)
+                positions = self._positions(text, old)
+            if old == new:
+                return ("ERROR: 'new' is the same as the current code. 'new' must be the CORRECTED line. "
+            "Work out what the line should return for the failing test's inputs.")
+            if not positions:
+                return self._mismatch_error(path, text, old, 0)
 
-        updated, err = self._splice(p, text, old, new, chosen)
+            if len(positions) > 1:
+                occ = _as_int(occurrence)
+                if _truthy(replace_all):
+                    chosen = positions
+                elif occ is not None:
+                    if not 1 <= occ <= len(positions):
+                        return (f"ERROR: occurrence must be between 1 and {len(positions)}; "
+                                "'old' matches that many places.")
+                    chosen = [positions[occ - 1]]
+                else:
+                    return self._ambiguous_error(path, p, text, old, positions)
+            else:
+                chosen = positions
+
+            updated, err = self._splice(p, text, old, new, chosen)
         if err:
             return err
 
@@ -578,6 +691,7 @@ class Tools:
         print("\n" + diff)
         if not ask_approval(f"Apply this edit to {path}?"):
             return "REJECTED by user. Do not retry the same edit; ask what they want."
+        self.backups.setdefault(key, text)
         p.write_text(updated)
         self.cur = candidate
         self.states.append(wd)
@@ -606,6 +720,7 @@ class Tools:
             return "REJECTED by user."
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content)
+        self.created.add(str(p))
         return f"Created {path}."
 
     def run_tests(self, command: str = "python -m pytest -q") -> str:
@@ -616,7 +731,7 @@ class Tools:
             argv.append("--tb=short")
         if argv[0] in ("python", "python3"):
             argv[0] = sys.executable
-        if not ask_approval(f"Run: {command}?"):
+        if  not self.trust_tests and not ask_approval(f"Run: {command}?"):
             return "REJECTED by user."
 
         env, trace_file = None, None
@@ -681,6 +796,8 @@ SCHEMAS = [
           {"path": S, "content": S}, ["path", "content"]),
     _tool("run_tests", "Run the test suite (pytest/unittest/npm test only). User approves.",
           {"command": S}),
+    _tool("list_symbols", "List function and class definitions (name and line number) in a file or "
+          "the whole project. Use match to filter by name.", {"path": S, "match": S}),
     _tool("get_function", "Show the source of one function or class by name, with line numbers.",
           {"name": S, "path": S}, ["name"]),
     _tool("find_references", "Find every place a function, class or variable name is used.",

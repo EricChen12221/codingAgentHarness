@@ -4,7 +4,6 @@ from fnmatch import fnmatch
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".idea", ".pytest_cache"}
 MAX_OUTPUT_CHARS = 6000
-AUTO_APPROVE = False
 ALLOWED_COMMANDS = (
     ["pytest"],
     ["python", "-m", "pytest"],
@@ -13,6 +12,8 @@ ALLOWED_COMMANDS = (
     ["python3", "-m", "unittest"],
     ["npm", "test"],
 )
+AUTO_APPROVE = False
+
 
 def resolve_in_workspace(root: Path, rel: str) -> Path:
     """Resolve a model-supplied path; refuse anything that escapes the workspace."""
@@ -34,9 +35,9 @@ def command_allowed(argv: list[str]) -> bool:
 
 
 def truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
-    if len(text) <= MAX_OUTPUT_CHARS:
+    if len(text) <= limit:
         return text
-    half = MAX_OUTPUT_CHARS // 2
+    half = limit // 2
     return (text[:half]
             + f"\n...[{len(text) - limit} chars cut]...\n"
             + text[-half:])

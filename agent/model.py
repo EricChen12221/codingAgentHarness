@@ -20,7 +20,7 @@ def chat(model: str, messages: list[dict], tools: list[dict]) -> dict:
         "model": model,
         "messages": messages,
         "stream": False,
-        "options": {"temperature": 0.2, "num_ctx": 8192, "num_predict": 1024},
+        "options": {"temperature": TEMPERATURE, "num_ctx": NUM_CTX, "num_predict": NUM_PREDICT},
     }
     if tools:                                   # some Ollama versions dislike "tools": []
         payload["tools"] = tools
