@@ -454,7 +454,7 @@ class Tools:
         """Find the unique span of whole lines in `text` whose code (ignoring trailing
         comments/whitespace) equals the lines in `old`. Returns the exact original span."""
         def norm(line: str) -> str:
-            return _STR_OR_COMMENT.sub(lambda m: m.group(1) or "", line).strip()
+            return _STR_OR_COMMENT.sub(lambda m: m.group(1) or "", line).strip().replace("'", '"')
         want = [norm(l) for l in old.strip("\n").split("\n")]
         want = [w for w in want if w]
         if not want:
@@ -491,6 +491,15 @@ class Tools:
                 indent = first[:len(first) - len(first.lstrip())]
                 new = textwrap.indent(textwrap.dedent(new), indent)
                 old = fixed
+        if text.count(old) == 0 and "\n" in old and "\n" in new:
+            for m in re.finditer(r'^[ \t]*("""|\'\'\')[\s\S]*?\1[ \t]*\n', text, re.M):
+                doc = m.group(0)
+                bare = text[:m.start()] + text[m.end():]   # file without this docstring
+                i = bare.find(old)
+                # match only if the docstring sits right after old's first line
+                if bare.count(old) == 1 and m.start() == i + old.find("\n") + 1:
+                    head, rest = new.split("\n", 1)
+                    return text[i:i + len(old) + len(doc)], head + "\n" + doc + rest
         return old, new
 
     @staticmethod
@@ -637,6 +646,39 @@ class Tools:
         body = "\n".join(f"{i}: {l}" for i, l in enumerate(b[lo:hi], lo + 1))
         return lo + 1, hi, body
 
+    def _apply(self, p, path, text, updated, old, new, count=1):        
+        key = str(p)
+        self.orig.setdefault(key, _digest(text))
+        self.cur.setdefault(key, self.orig[key])
+        candidate = {**self.cur, key: _digest(updated)}
+        wd = self._wdigest(self.orig, candidate)
+        if wd in self.states:
+            return self._revert_error(path)
+
+        diff = "".join(difflib.unified_diff(text.splitlines(True), updated.splitlines(True),
+                                            f"a/{path}", f"b/{path}"))
+        print("\n" + diff)
+        if not ask_approval(f"Apply this edit to {path}?"):
+            return "REJECTED by user. Do not retry the same edit; ask what they want."
+        self.backups.setdefault(key, text)
+        p.write_text(updated)
+        self.cur = candidate
+        self.states.append(wd)
+        self.attempts.setdefault(key, []).append((_snip(old), _snip(new)))
+        change = self._change_summary(text, updated, max_lines=8 if count == 1 else 14)
+        places = f" ({count} places)" if count > 1 else ""
+        if len(updated.splitlines()) <= SMALL_FILE_LINES:
+            numbered = "\n".join(f"{i}: {l}" for i, l in enumerate(updated.splitlines(), 1))
+            return (f"Edited {path}{places}. Change:\n{change}\nFile contents now (no need to re-read "
+                    "this file; if the failure now points at a different file, read that one):\n"
+                    f"{truncate(numbered)}\nNow call run_tests.")
+        lo, hi, body = self._changed_region(text, updated)
+        if hi - lo > 60:                                   # many edits far apart: the change list is enough
+            body = "(changed lines are listed above)"
+        return (f"Edited {path}{places}. Change:\n{change}\nLines {lo}-{hi} now read:\n{body}\n"
+                "The rest of the file is unchanged. Now call run_tests.")
+
+
     # mutating tools (gated by the human)
     def edit_file(self, path, old, new, occurrence=None, replace_all=False):
         p = resolve_in_workspace(self.root, path)
@@ -655,10 +697,20 @@ class Tools:
                 old, new = self._resolve_old(text, old, new)
                 positions = self._positions(text, old)
             if old == new:
-                return ("ERROR: 'new' is the same as the current code. 'new' must be the CORRECTED line. "
-            "Work out what the line should return for the failing test's inputs.")
+                if old.strip() and old not in text:
+                    msg = (f"ERROR: this code is NOT in {path} yet, so edit_file cannot add it. "
+                        "Use insert_lines instead.")
+                    if old.lstrip().startswith(("import ", "from ")):
+                        call = {"name": "insert_lines",
+                                "arguments": {"path": path, "line": 1, "content": new}}
+                        msg += " Send exactly this:\n" + json.dumps(call)
+                    return msg
+                return ("ERROR: 'new' is the same as the current code. 'new' must be the CORRECTED "
+                        "line. Work out what the line should return for the failing test's inputs.")
             if not positions:
-                return self._mismatch_error(path, text, old, 0)
+                return (self._mismatch_error(path, text, old, 0)
+                        + "\nIf you meant to ADD code that is not in the file, do not use edit_file. "
+                        "Call insert_lines with path, line and content.")
 
             if len(positions) > 1:
                 occ = _as_int(occurrence)
@@ -678,36 +730,30 @@ class Tools:
         if err:
             return err
 
-        key = str(p)
-        self.orig.setdefault(key, _digest(text))
-        self.cur.setdefault(key, self.orig[key])
-        candidate = {**self.cur, key: _digest(updated)}
-        wd = self._wdigest(self.orig, candidate)
-        if wd in self.states:
-            return self._revert_error(path)
+        return self._apply(p, path, text, updated, old, new, len(chosen))
 
-        diff = "".join(difflib.unified_diff(text.splitlines(True), updated.splitlines(True),
-                                            f"a/{path}", f"b/{path}"))
-        print("\n" + diff)
-        if not ask_approval(f"Apply this edit to {path}?"):
-            return "REJECTED by user. Do not retry the same edit; ask what they want."
-        self.backups.setdefault(key, text)
-        p.write_text(updated)
-        self.cur = candidate
-        self.states.append(wd)
-        self.attempts.setdefault(key, []).append((_snip(old), _snip(new)))
-        change = self._change_summary(text, updated, max_lines=8 if len(chosen) == 1 else 14)
-        places = f" ({len(chosen)} places)" if len(chosen) > 1 else ""
-        if len(updated.splitlines()) <= SMALL_FILE_LINES:
-            numbered = "\n".join(f"{i}: {l}" for i, l in enumerate(updated.splitlines(), 1))
-            return (f"Edited {path}{places}. Change:\n{change}\nFile contents now (no need to re-read "
-                    "this file; if the failure now points at a different file, read that one):\n"
-                    f"{truncate(numbered)}\nNow call run_tests.")
-        lo, hi, body = self._changed_region(text, updated)
-        if hi - lo > 60:                                   # many edits far apart: the change list is enough
-            body = "(changed lines are listed above)"
-        return (f"Edited {path}{places}. Change:\n{change}\nLines {lo}-{hi} now read:\n{body}\n"
-                "The rest of the file is unchanged. Now call run_tests.")
+    def insert_lines(self, path: str, line: int, content: str) -> str:
+        p = resolve_in_workspace(self.root, path)
+        if is_protected(self.root, p):
+            return self._protected_error()
+        if str(p) not in self.read_since_edit:
+            return "ERROR: read_file this file first, then retry."
+        text = p.read_text()
+        lines = text.splitlines(True)
+        line = int(line)
+        if not 1 <= line <= len(lines) + 1:
+            return f"ERROR: 'line' must be between 1 and {len(lines) + 1}."
+        before = "".join(lines[:line - 1])
+        if before and not before.endswith("\n"):
+            before += "\n"
+        updated = before + content.rstrip("\n") + "\n" + "".join(lines[line - 1:])
+        if p.suffix == ".py":
+            try:
+                compile(updated, str(p), "exec")
+            except SyntaxError as e:
+                return f"ERROR: this would create a syntax error ({e.msg}). File NOT changed."
+        return self._apply(p, path, text, updated, "", content)
+        
 
     def create_file(self, path: str, content: str) -> str:
         p = resolve_in_workspace(self.root, path)
@@ -787,11 +833,16 @@ SCHEMAS = [
           {"path": S, "start": {"type": "integer"}, "end": {"type": "integer"}}, ["path"]),
     _tool("search_files", "Regex search across project files.",
           {"pattern": S, "path": S}, ["pattern"]),
-    _tool("edit_file", "Replace a snippet in a file. 'old' and 'new' must be whole lines including "
-          "leading indentation. If 'old' appears in several places you are told where; then pass "
-          "occurrence=N to change one of them, or replace_all=true to change all. User approves.",
+    _tool("edit_file", "CHANGE code that is already in a file. 'old' must be copied from the "
+          "file. To add new code, use insert_lines instead. If 'old' appears in several "
+          "places, pass occurrence=N or replace_all=true. User approves.",
           {"path": S, "old": S, "new": S, "occurrence": {"type": "integer"},
            "replace_all": {"type": "boolean"}}, ["path", "old", "new"]),
+    _tool("insert_lines", "ADD code that is not in the file yet (an import, function or "
+          "statement) before the given line number. Replaces nothing. 'content' must include "
+          "its own indentation. User approves.",
+          {"path": S, "line": {"type": "integer"}, "content": S}, 
+          ["path", "line", "content"]),
     _tool("create_file", "Create a new file. User approves.",
           {"path": S, "content": S}, ["path", "content"]),
     _tool("run_tests", "Run the test suite (pytest/unittest/npm test only). User approves.",

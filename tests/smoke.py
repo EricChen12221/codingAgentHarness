@@ -224,6 +224,136 @@ with tempfile.TemporaryDirectory() as tmp:
           t.edit_file("calc.py", "return 4", "return 3").startswith("Edited"))
     check("edit result shows a compact change", "Change:\n-    return 3\n+    return 5" in t.edit_file("calc.py", "return 3", "return 5"))
 
+print("ambiguous edits (fixture 10)")
+OLD10, NEW10 = "return part / whole * 10", "return part / whole * 100"
+w = tmpcopy("10_repeated_bug"); t = Tools(str(w))
+out = t.run_tests()
+check("10: the hint shows all three failing functions", all(f"pct_{x} is defined in rates.py" in out for x in "abc"))
+r = t.edit_file("rates.py", OLD10, NEW10)
+check("10: ambiguous edit lists every match with its function and changes nothing",
+      r.startswith("ERROR") and "matches 3 places" in r and all(f"in pct_{x}()" in r for x in "abc")
+      and "occurrence=N" in r and "replace_all=true" in r and OLD10 in (w / "rates.py").read_text(), r)
+check("10: the error is short (no file dump)", len(r) < 700, f"{len(r)} chars")
+check("10: occurrence out of range is explained", "between 1 and 3" in t.edit_file("rates.py", OLD10, NEW10, occurrence=9))
+r = t.edit_file("rates.py", OLD10, NEW10, occurrence=2)
+txt = (w / "rates.py").read_text()
+check("10: occurrence=2 changes only pct_b", r.startswith("Edited") and txt.count(NEW10) == 1
+      and "def pct_b(part, whole):\n    return part / whole * 100" in txt, r[:120])
+r = t.edit_file("rates.py", OLD10, NEW10)
+check("10: the fixed line is no longer a match (word boundary), so only 2 places are offered",
+      "matches 2 places" in r and "pct_b" not in r and "pct_a" in r and "pct_c" in r, r)
+t.edit_file("rates.py", OLD10, NEW10, occurrence="2")            # a string, as a model may send it
+r = t.edit_file("rates.py", OLD10, NEW10)                        # one left: no extra argument needed
+txt = (w / "rates.py").read_text()
+check("10: the last remaining match needs no extra argument; no line became * 1000",
+      r.startswith("Edited") and txt.count(NEW10) == 3 and "* 1000" not in txt, r[:120])
+check("10: tests pass after three single edits", t.run_tests().startswith("exit code 0"))
+
+w = tmpcopy("10_repeated_bug"); t = Tools(str(w)); t.run_tests()
+t.edit_file("rates.py", OLD10, NEW10, occurrence=1)
+r = t.edit_file("rates.py", OLD10, NEW10, replace_all="true")
+txt = (w / "rates.py").read_text()
+check("10: replace_all after a partial fix changes only the 2 remaining lines (never * 1000)",
+      r.startswith("Edited rates.py (2 places)") and txt.count(NEW10) == 3 and "* 1000" not in txt, r[:100])
+w = tmpcopy("10_repeated_bug"); t = Tools(str(w)); t.run_tests()
+r = t.edit_file("rates.py", OLD10, NEW10, replace_all=True)
+check("10: replace_all fixes all three in one call and the tests pass",
+      r.startswith("Edited rates.py (3 places)") and t.run_tests().startswith("exit code 0"), r[:100])
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root / "m.py").write_text("def a():\n    return 1\n\n\ndef b():\n    return 1\n")
+    t = Tools(str(root)); t.read_file("m.py")
+    r = t.edit_file("m.py", "return 1", "try:\n    return 2\nexcept TypeError:\n    return 0", replace_all=True)
+    txt = (root / "m.py").read_text()
+    check("replace_all re-indents a multi-line replacement at every place",
+          r.startswith("Edited") and txt.count("    try:\n        return 2\n    except TypeError:\n        return 0") == 2, r[:150])
+    (root / "m.py").write_text("def a():\n    return 1\n\n\ndef b():\n    return 1\n")
+    t = Tools(str(root)); t.read_file("m.py")
+    check("a unique match ignores occurrence / replace_all",
+          t.edit_file("m.py", "def a():\n    return 1", "def a():\n    return 5", occurrence=3).startswith("Edited"))
+
+print("loop replays on fixture 10")
+EDIT = dict(path="rates.py", old=OLD10, new=NEW10)
+w = tmpcopy("10_repeated_bug"); a = Agent("fake", str(w))
+model.chat = scripted([call("run_tests"), call("edit_file", **EDIT), call("edit_file", **EDIT, replace_all=True)])
+out = a.run("fix it")
+tm = [m["content"] for m in a.messages if m.get("role") == "tool"]
+check("10 replay A: ambiguous error, then replace_all -> tests pass in 3 tool calls",
+      "matches 3 places" in tm[1] and out.startswith("Tests pass after 3") , f"{out!r} {tm[1][:80]}")
+
+w = tmpcopy("10_repeated_bug"); a = Agent("fake", str(w))
+model.chat = scripted([call("run_tests"), call("edit_file", **EDIT, occurrence=1),
+                       call("edit_file", **EDIT, occurrence=1), call("edit_file", **EDIT)])
+out = a.run("fix it")
+tm = [m["content"] for m in a.messages if m.get("role") == "tool"]
+check("10 replay B: three single edits; progress reported (3 -> 2 failing); tests pass in 4 calls",
+      "Progress: 3 failing tests before your edit, 2 now." in tm[1] and out.startswith("Tests pass after 4"),
+      f"{out!r} | {tm[1][-200:]}")
+check("10 replay B: the prompt stays small throughout", a.max_prompt_tokens < 3000, f"{a.max_prompt_tokens}")
+
+print("idle test runs and code written in messages (the fixture 10 transcript)")
+FENCE = "```"
+prose_fix = {"role": "assistant", "content":
+    "Here is the updated code:\n\n" + FENCE + "python\ndef pct_a(part, whole):\n    return part / float(whole) * 10\n"
+    + FENCE + '\n\n{"name": "run_tests", "arguments": {}}'}
+w = tmpcopy("10_repeated_bug"); a = Agent("fake", str(w))
+model.chat = scripted([call("run_tests"), prose_fix])
+a.run("fix it")
+tm = [m["content"] for m in a.messages if m.get("role") == "tool"]
+check("a test re-run with no file change is refused, not executed",
+      tm[1].startswith("ERROR: no file has changed") and "exit code" not in tm[1], tm[1][:120])
+check("when the model wrote a code block, the refusal says messages do not change files",
+      "Code you write in a message does not change any file." in tm[1] and "call edit_file" in tm[1])
+w = tmpcopy("10_repeated_bug"); a = Agent("fake", str(w))
+model.chat = scripted([call("run_tests"), call("run_tests")])
+a.run("fix it")
+tm = [m["content"] for m in a.messages if m.get("role") == "tool"]
+check("without a code block the refusal does not mention one", "does not change any file" not in tm[1])
+
+w = tmpcopy("10_repeated_bug"); a = Agent("fake", str(w))
+model.chat = scripted([call("run_tests")] * 8)
+out = a.run("fix it")
+check("three refused re-runs end the run with a clear status",
+      out.startswith("Stopped: the model kept re-running the tests") and a.steps == 4 and a.idle_runs == 3, f"{out!r} steps={a.steps}")
+
+w = tmpcopy("06_big_file"); a = Agent("fake", str(w))
+model.chat = scripted([call("run_tests"),
+    call("edit_file", path="calc.py", old="return sum(nums) * len(nums)", new="return sum(nums) * len(nums) + 0"),
+    call("run_tests")])
+a.run("fix it")
+tm = [m["content"] for m in a.messages if m.get("role") == "tool"]
+check("after an edit its verification counts as a run, so an immediate re-run is refused",
+      tm[2].startswith("ERROR: no file has changed"))
+w = tmpcopy("06_big_file"); a = Agent("fake", str(w))
+model.chat = scripted([call("run_tests"), call("edit_file", path="calc.py", old="nope", new="x"), call("run_tests")])
+a.run("fix it")
+tm = [m["content"] for m in a.messages if m.get("role") == "tool"]
+check("a FAILED edit changes nothing, so a re-run is still refused", tm[2].startswith("ERROR: no file has changed"))
+
+print("numeric relation")
+check("2.5 vs 25 -> exactly 10 times", "exactly 10 times" in sig.relation("2.5", "25"))
+check("25 vs 2.5 -> exactly 1/10", "exactly 1/10" in sig.relation("25", "2.5"))
+check("sign flip", "sign flipped" in sig.relation("4", "-4"))
+check("no clean relation, zero, or non-numbers -> nothing",
+      sig.relation("3.0", "4") == "" and sig.relation("0", "5") == "" and sig.relation("[1]", "[2]") == "")
+w = tmpcopy("10_repeated_bug")
+a = Agent("fake", str(w), numeric_hint=True); model.chat = scripted([call("run_tests")]); a.run("fix it")
+first = [m["content"] for m in a.messages if m.get("role") == "tool"][0]
+check("numeric_hint=True: the first failing run states the relation",
+      "the code returned 2.5 but the test expects 25; the expected value is exactly 10 times" in first, first[-300:])
+a = Agent("fake", str(tmpcopy("10_repeated_bug"))); model.chat = scripted([call("run_tests")]); a.run("fix it")
+check("off by default", "exactly" not in [m["content"] for m in a.messages if m.get("role") == "tool"][0])
+
+print("dropping tools")
+w = tmpcopy("06_big_file"); a = Agent("fake", str(w), drop={"create_file", "list_files"})
+names = {x["function"]["name"] for x in a.schemas}
+check("drop removes tools from the schemas the model sees", "create_file" not in names and "list_files" not in names and "edit_file" in names)
+model.chat = scripted([call("create_file", path="x.py", content="pass"), {"role": "assistant", "content": "done"}])
+a.run("fix it")
+check("a dropped tool is refused if the model calls it anyway",
+      any("not available" in m.get("content", "") for m in a.messages if m.get("role") == "tool") and not (w / "x.py").exists())
+
 print("oscillation guard looks at the whole project, not one file")
 w = tmpcopy("08_cross_file"); a = Agent("fake", str(w))
 model.chat = scripted([call("run_tests"), call("read_file", path="pipeline.py"),
@@ -340,6 +470,127 @@ def boom(*a, **k):
 model.chat = boom
 r = evalrun.run_one(FIX06, "fake", save="none")
 check("an agent crash is recorded, not raised", (not r["passed"]) and r["error"] == "RuntimeError: boom", str(r["error"]))
+
+import importlib.util
+print("held-out set")
+import builtins, contextlib, io
+spec = importlib.util.spec_from_file_location("mh", ROOT / "evals" / "make_heldout.py")
+mh = importlib.util.module_from_spec(spec); spec.loader.exec_module(mh)
+HELD = Path(tempfile.mkdtemp()); HFX = mh.build(); mh.write(HFX, HELD)
+check("10 held-out fixtures: each fails as shipped and passes with its known fix", len(HFX) == 10 and mh.verify(HFX, HELD, quiet=True))
+def heldcopy(name):
+    d = Path(tempfile.mkdtemp()) / name
+    shutil.copytree(HELD / name, d)
+    return d
+evalrun.SETS["heldout"] = HELD
+model.chat = scripted([call("run_tests"), call("read_file", path="rules.py"),
+                       call("edit_file", path="rules.py", old="age > 18", new="age >= 18")])
+r = evalrun.run_one(HELD / "h03_boundary", "fake", save="none")
+check("run_one works on a held-out fixture", r["passed"] and r["diff_size"] == 2, str(r))
+def hpolicy(model_name, messages, tools):
+    n = sum(1 for m in messages if m["role"] == "tool")
+    model.last_prompt_tokens = 500
+    c = [call("run_tests"), call("read_file", path="rules.py"),
+         call("edit_file", path="rules.py", old="age > 18", new="age >= 18")][min(n, 2)]
+    return c
+model.chat = hpolicy
+buf = io.StringIO()
+old_argv = sys.argv
+sys.argv = ["run.py", "--set", "heldout", "--only", "h03_boundary", "--runs", "2", "--save", "none"]
+with contextlib.redirect_stdout(buf):
+    evalrun.main()
+sys.argv = old_argv
+out = buf.getvalue()
+check("run.py --set heldout runs that set and prints the reminder",
+      "set=heldout" in out and "do not tune the harness" in out and "2/2" in out, out)
+
+print("adding code with edit_file(old='')")
+SLUG = 'import re\n\n\ndef slugify(s):\n    s = re.sub(r"[^a-z0-9]+", "-", s.lower())\n    return s.strip("-")\n'
+w = heldcopy("h09_missing_function"); t = Tools(str(w))
+out = t.run_tests()
+check("h09 as shipped: the failure names the missing function", out.startswith("exit code 2") and "slugify" in out, out[:200])
+check("append needs the file to have been read first", t.edit_file("text.py", "", SLUG).startswith("ERROR: read_file"))
+t.read_file("text.py")
+check("append refuses an empty addition", t.edit_file("text.py", "", "  \n").startswith("ERROR: 'new' is empty"))
+r = t.edit_file("text.py", "", "def broken(:\n    pass\n")
+check("append rejects code that does not compile and leaves the file alone",
+      "syntax error" in r and "slugify" not in (w / "text.py").read_text() and "broken" not in (w / "text.py").read_text(), r)
+r = t.edit_file("text.py", "", SLUG)
+txt = (w / "text.py").read_text()
+check("append adds the code after two blank lines", r.startswith("Edited text.py") and txt.endswith('return s.strip("-")\n')
+      and 'return s.upper() + "!"\n\n\nimport re' in txt, r[:100])
+check("h09 passes once slugify is appended", t.run_tests().startswith("exit code 0"))
+check("append to a test file is refused", "read-only" in Tools(str(w)).edit_file("test_text.py", "", "x = 1\n"))
+w = heldcopy("h09_missing_function"); a = Agent("fake", str(w))
+model.chat = scripted([call("run_tests"), call("read_file", path="text.py"), call("edit_file", path="text.py", old="", new=SLUG)])
+out = a.run("fix it")
+check("h09 replay through the loop: three tool calls, tests pass", out.startswith("Tests pass after 3"), out)
+
+print("interactive: trusted test runs, session changes, undo")
+w = tmpcopy("06_big_file")
+safety.AUTO_APPROVE = False
+real_input = builtins.input
+def no_input(*a, **k):
+    raise AssertionError("asked for approval")
+try:
+    builtins.input = no_input
+    r = Tools(str(w), trust_tests=True).run_tests()
+    check("trust_tests=True runs the tests without asking", r.startswith("exit code 1"), r[:60])
+    builtins.input = lambda *a, **k: "n"
+    check("trust_tests=False still asks (and 'n' refuses)", Tools(str(w)).run_tests().startswith("REJECTED"))
+finally:
+    builtins.input = real_input
+    safety.AUTO_APPROVE = True
+
+w = tmpcopy("06_big_file"); t = Tools(str(w))
+t.run_tests()
+t.edit_file("calc.py", "return sum(nums) * len(nums)", "return sum(nums) / len(nums)")
+t.create_file("notes.py", "x = 1\n")
+check("session_changes lists modified and created files", t.session_changes() == [("calc.py", "modified"), ("notes.py", "created")], str(t.session_changes()))
+d = t.session_diff()
+check("session_diff shows both", "+    return sum(nums) / len(nums)" in d and "+x = 1" in d)
+undone = t.undo_session()
+check("undo restores the file and removes the created one",
+      (w / "calc.py").read_text() == (FIX / "06_big_file" / "calc.py").read_text() and not (w / "notes.py").exists()
+      and sorted(undone) == ["removed notes.py", "restored calc.py"], str(undone))
+check("after undo there is nothing to undo and edits need a fresh read",
+      t.session_changes() == [] and t.undo_session() == []
+      and t.edit_file("calc.py", "return sum(nums) * len(nums)", "x").startswith("ERROR: read_file"))
+
+print("interactive: the REPL (scripted model, injected input)")
+spec = importlib.util.spec_from_file_location("maincli", ROOT / "main.py")
+maincli = importlib.util.module_from_spec(spec); spec.loader.exec_module(maincli)
+def run_repl(agent, lines):
+    it, out = iter(lines), []
+    maincli.repl(agent, read=lambda prompt: next(it), write=out.append)
+    return "\n".join(out)
+
+w = tmpcopy("06_big_file"); a = Agent("fake", str(w), trust_tests=True)
+model.chat = scripted(fix06)
+out = run_repl(a, ["fix it", "/diff", "/undo", "/diff", "/quit"])
+check("REPL: a fix request reports the result and what changed", "Tests pass after 2" in out and "calc.py (modified)" in out, out[:200])
+check("REPL: /diff shows the change", "+    return sum(nums) / len(nums)" in out)
+check("REPL: /undo restores the file and tells the agent",
+      (w / "calc.py").read_text() == (FIX / "06_big_file" / "calc.py").read_text()
+      and a.messages[-1]["content"].startswith("[The user undid") and "restored calc.py" in out)
+check("REPL: /diff after undo reports no changes", out.rstrip().endswith("(no changes this session)"), out[-80:])
+
+def interrupt(*a, **k):
+    raise KeyboardInterrupt
+w = tmpcopy("06_big_file"); a = Agent("fake", str(w))
+model.chat = interrupt
+out = run_repl(a, ["do something", "/quit"])
+check("REPL: Ctrl-C mid-request drops it from the history and keeps going", "interrupted" in out and len(a.messages) == 1)
+from agent.model import ModelError
+def model_down(*a, **k):
+    raise ModelError("Model call failed (URLError): connection refused")
+a = Agent("fake", str(w)); model.chat = model_down
+out = run_repl(a, ["do something", "/quit"])
+check("REPL: a model error is shown and the history is cleaned up", "connection refused" in out and len(a.messages) == 1)
+a = Agent("fake", str(w)); a.messages.append({"role": "user", "content": "old"})
+out = run_repl(a, ["", "/help", "/new", "/quit"])
+check("REPL: blank lines ignored, /help lists commands, /new starts over",
+      "/undo" in out and "(new conversation)" in out and len(a.messages) == 1)
 
 model.chat = real_chat
 print(f"\n{sum(results)}/{len(results)} checks passed")

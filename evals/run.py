@@ -1,6 +1,8 @@
 import argparse
 import contextlib
 import io
+import hashlib
+import difflib
 import shutil
 import subprocess
 import sys
@@ -13,12 +15,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agent import safety
 from agent.loop import Agent
-from agent.model import ModelError
-import hashlib
+from agent.tools import TOOL_NAMES
 
-import difflib
 
 FIXTURES = Path(__file__).parent / "fixtures"
+SETS = {"tuned": FIXTURES, "heldout": Path(__file__).parent / "heldout"}
 RESULTS = Path(__file__).parent / "results"      # absolute, so it works from any directory
 PROMPT = "Run the tests, find the bugs and fix them"
 
@@ -56,7 +57,7 @@ def grade(workdir: Path) -> bool:
     return r.returncode == 0
 
 def run_one(fixture: Path, model: str, nav=False, trace=False, hint=True, save="all",
-            escape=False, repo_map=False) -> dict:
+            escape=False, repo_map=False, drop=()) -> dict:
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / "project"
         shutil.copytree(fixture, work,
@@ -64,7 +65,7 @@ def run_one(fixture: Path, model: str, nav=False, trace=False, hint=True, save="
 
         before = test_hashes(work)
 
-        agent = Agent(model, str(work), nav=nav, trace=trace, hint=hint, escape=escape, repo_map=repo_map)
+        agent = Agent(model, str(work), nav=nav, trace=trace, hint=hint, escape=escape, repo_map=repo_map, drop=drop)
         start = time.time()
         error = None
         result = ""
@@ -107,42 +108,55 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="qwen2.5-coder:7b")
     ap.add_argument("--runs", type=int, default=3)
+    ap.add_argument("--set", choices=list(SETS), default="tuned",
+                    help="tuned = fixtures the harness was developed against; heldout = never tuned on")
     ap.add_argument("--only", help="run a single fixture by name")
     ap.add_argument("--nav", action="store_true", help="enable get_function / find_references / list_symbols")
     ap.add_argument("--trace", action="store_true", help="append an execution trace to failing test output")
     ap.add_argument("--no-hint", action="store_true", help="don't name the function under test")
     ap.add_argument("--escape", action="store_true", help="let the model call report_blocked when stuck")
     ap.add_argument("--map", action="store_true", help="prepend a compact map of source files to the task")
+    ap.add_argument("--drop", default="", help="comma-separated tools to withhold, e.g. create_file,list_files")
     ap.add_argument("--keep", action="store_true", help="don't delete earlier saved runs of each fixture")
     ap.add_argument("--save", choices=["all", "fail", "none"], default="all",
                     help="which runs to save under evals/results")
     a = ap.parse_args()
 
+    drop = [t for t in a.drop.split(",") if t]
+    unknown = [t for t in drop if t not in TOOL_NAMES]
+    if unknown:
+        sys.exit(f"Unknown tool(s) {unknown}. Valid: {', '.join(sorted(TOOL_NAMES))}")
+
     safety.AUTO_APPROVE = True  # safe here: agent only touches throwaway temp copies
 
-    fixtures = sorted(p for p in FIXTURES.iterdir() if p.is_dir())
+    fixdir = SETS[a.set]
+    fixtures = sorted(p for p in fixdir.iterdir() if p.is_dir())
     if a.only:
         fixtures = [p for p in fixtures if p.name == a.only]
         if not fixtures:
             sys.exit(f"No fixture named {a.only!r}. Available: "
                      f"{', '.join(p.name for p in sorted(FIXTURES.iterdir()) if p.is_dir())}")
 
-    flags = [f for f, on in (("nav", a.nav), ("trace", a.trace), ("no-hint", a.no_hint), ("escape", a.escape)) if on]
+    flags = [f for f, on in (("nav", a.nav), ("trace", a.trace), ("no-hint", a.no_hint), ("escape", a.escape), ("map", a.map)) if on]
     print(f"model={a.model}  runs/fixture={a.runs}  flags={','.join(flags) or 'none'}\n")
     
     total_pass = total_runs = 0
     text_total = call_total = 0
+
+    if drop:
+        flags.append("drop=" + "+".join(drop))
+    print(f"model={a.model}  set={a.set}  runs/fixture={a.runs}  flags={','.join(flags) or 'none'}\n")
+    if a.set == "heldout":
+        print("(held-out set: do not tune the harness against these transcripts; log the score and stop)\n")
     try:
         for fx in fixtures:
             if not a.keep:
                 clear_results(fx.name)
             results = [run_one(fx, a.model, nav=a.nav, trace=a.trace,
-                               hint=not a.no_hint, save=a.save) for _ in range(a.runs)]
+                               hint=not a.no_hint, save=a.save, escape=a.escape,
+                               repo_map=a.map, drop=drop) for _ in range(a.runs)]
             ok_runs = [r for r in results if r["passed"]]
             passes = len(ok_runs)
-
-            total_pass += passes
-            total_runs += a.runs
 
             def avg(key, rs=results):
                 return sum(r[key] for r in rs) / len(rs) if rs else 0
@@ -163,6 +177,8 @@ def main():
             print(f"{fx.name:<22} {f'{passes}/{a.runs}':<6} calls {avg('model_calls'):>4.1f}   "
                   f"{avg('seconds'):>4.0f}s   peak {peak:>5}   diff {diff:>4}"
                   + (f"   [{alarms}]" if alarms else ""))
+            total_pass += passes
+            total_runs += a.runs
     except KeyboardInterrupt:
         print("\ninterrupted")
     if call_total:

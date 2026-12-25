@@ -11,6 +11,7 @@ from .safety import resolve_in_workspace, truncate
 SYSTEM = """You are a coding assistant working inside one project directory.
 - Test files are read-only. Fix the source code so the tests pass.
 - The bug may be in a helper or module that the failing function calls or imports, not only in the function the test names.
+- To change existing code, use edit_file. To add missing code, use insert_lines.
 - Read a file before editing it.
 - After editing, run the tests.
 - When the tests pass, reply with a one-sentence summary and no tool call."""
@@ -56,14 +57,14 @@ def extract_text_tool_call(content: str):
 class Agent:
     def __init__(self, model_name, workspace, verbose=False, system=SYSTEM,
                  tool_names=None, max_steps=MAX_STEPS, stop_on_pass=True, think_after=0, 
-                 nav=False, hint=True, trace=False, escape=False, repo_map=False):
+                 nav=False, hint=True, trace=False, escape=False, repo_map=False, drop=()):
         self.model_name = model_name
         self.workspace = workspace
         self.tools = Tools(workspace, hint=hint, trace=trace)
         if tool_names is None:
             tool_names = (BASE_TOOLS | (NAV_TOOLS if nav else set())
                          | (ESCAPE_TOOLS if escape else set()))
-        self.allowed = set(tool_names)
+        self.allowed = set(tool_names) - set(drop)
         self.schemas = [s for s in SCHEMAS if s["function"]["name"] in self.allowed]
         self.max_steps = max_steps
 
@@ -203,7 +204,14 @@ class Agent:
             reply = self._chat(self.schemas)
             self.messages.append(reply)
             native = reply.get("tool_calls")
-            calls = native or extract_text_tool_call(reply.get("content", "")) or []
+            if native:
+                calls = native
+            else:
+                text_calls, text_err = extract_text_tool_call(reply.get("content", ""))
+                if text_err:
+                    self.messages.append({"role": "user", "content": text_err})
+                    continue
+                calls = text_calls or []
             if calls and not native:
                 self.text_calls += len(calls)
 
@@ -240,7 +248,7 @@ class Agent:
                         self.blocked = str(args.get("reason", "")) or "no reason given"
                     elif name == "create_file" and result.startswith("Created"):
                         self.edits_pending = True
-                    elif name == "edit_file" and result.startswith("Edited"):
+                    elif name in ("edit_file", "insert_lines") and result.startswith("Edited"):
                         self.edits_pending = True
                         self.tests_fresh = False
                         # auto-verify: run the tests right after a successful edit
@@ -273,7 +281,7 @@ class Agent:
 
                 #Remember which file each read/edit result describes
                 idx = len(self.messages)
-                if name in ("read_file", "edit_file") and not result.startswith(("ERROR", "REJECTED")):
+                if name in ("read_file", "edit_file", "insert_lines") and not result.startswith(("ERROR", "REJECTED")):
                     try:
                         rp = str(resolve_in_workspace(self.tools.root, args.get("path", "")))
                     except Exception:
